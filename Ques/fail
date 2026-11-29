@@ -1,36 +1,106 @@
-# Entity filter for the PIBB report -- applied to every input that carries
-# ENTITY_CD (INPUT_BNM_DIR files and INPUT_LOAN_DIR LNCOMM). Written against
-# the alias `src` used by _read_rows().
-PIBB_ENTITY_WHERE = "TRIM(CAST(src.ENTITY_CD AS VARCHAR)) = 'PIBB'"
+def derive_report_context() -> dict:
+    """Macro-variable equivalents of the REPTDATE step (NOWK: exact day 8/15/22, else 4)."""
+    reptdate = get_batch_date()
+
+    return {
+        "reptdate": reptdate,
+        "nowk": {8: "1", 15: "2", 22: "3"}.get(reptdate.day, "4"),
+        "reptyear": reptdate.strftime("%Y"),
+        "reptyear2": reptdate.strftime("%y"),
+        "reptmon": reptdate.strftime("%m"),
+        "rdate": reptdate.strftime("%d/%m/%y"),
+        "reptmth": calendar.month_name[reptdate.month].upper(),
+    }
 
 
 
 
-print("\nStep 3: Converting (temporary Parquet) and loading inputs...")
-# ISASD / IBTRAD / DISPAY are not entity-split here -- unchanged
-isasd_loan_rows     = _read_sas_rows(INPUT_ISASD_LOAN_FILE,     LOAN_SELECT,   "ISASD_LOAN")
+print("Step 1: Deriving report date...")
+CTX = derive_report_context()
+REPTYEAR_I = int(CTX["reptyear"])
+REPTMON_I = int(CTX["reptmon"])
+REPTMON = CTX["reptmon"]
+REPTWEEK = CTX["nowk"]
+REPTYEAR2 = CTX["reptyear2"]
+print(f"  RDATE: {CTX['rdate']}  NOWK: {CTX['nowk']}")
 
-# PIBB report -> only ENTITY_CD = 'PIBB' rows from the BNM loan-family files
-bnm_loan_cur_rows   = _read_sas_rows(INPUT_BNM_LOAN_CUR_FILE,   LOAN_SELECT,   "BNM_LOAN_CUR",
-                                     where_sql=PIBB_ENTITY_WHERE)
-bnm_loan_prev_rows  = _read_sas_rows(INPUT_BNM_LOAN_PREV_FILE,  LOAN_SELECT,   "BNM_LOAN_PREV",
-                                     where_sql=PIBB_ENTITY_WHERE)
-bnm_lnwof_cur_rows  = _read_sas_rows(INPUT_BNM_LNWOF_CUR_FILE,  LOAN_SELECT,   "BNM_LNWOF_CUR",
-                                     where_sql=PIBB_ENTITY_WHERE)
-bnm_lnwod_cur_rows  = _read_sas_rows(INPUT_BNM_LNWOD_CUR_FILE,  LOAN_SELECT,   "BNM_LNWOD_CUR",
-                                     where_sql=PIBB_ENTITY_WHERE)
-bnm_lnwof_prev_rows = _read_sas_rows(INPUT_BNM_LNWOF_PREV_FILE, LOAN_SELECT,   "BNM_LNWOF_PREV",
-                                     where_sql=PIBB_ENTITY_WHERE)
-bnm_lnwod_prev_rows = _read_sas_rows(INPUT_BNM_LNWOD_PREV_FILE, LOAN_SELECT,   "BNM_LNWOD_PREV",
-                                     where_sql=PIBB_ENTITY_WHERE)
 
-ibtrad_rows         = _read_sas_rows(INPUT_BTBNM_IBTRAD_FILE,   IBTRAD_SELECT, "BTBNM_IBTRAD")
-dispay_raw_rows     = _read_sas_rows(INPUT_DISPAY_FILE,         DISPAY_SELECT, "DISPAY")
-# PIBB program -> only ENTITY_CD = 'PIBB' commitment rows
-lncomm_rows         = _read_sas_rows(INPUT_LOAN_LNCOMM_FILE,    LNCOMM_SELECT, "LNCOMM",
-                                     where_sql=PIBB_ENTITY_WHERE)
-print(f"  ISASD LOAN rows: {len(isasd_loan_rows):,}   BNM LOAN(cur) rows: {len(bnm_loan_cur_rows):,}")
-print(f"  IBTRAD rows: {len(ibtrad_rows):,}   DISPAY rows: {len(dispay_raw_rows):,}   LNCOMM(PIBB) rows: {len(lncomm_rows):,}")
+
+
+INPUT_CIS_DEPOSIT_SA_FILE   = CIS_DIR / f"cisr1sa{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (SA part)
+INPUT_CIS_DEPOSIT_FD_FILE   = CIS_DIR / f"cisr1fd{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (FD part)
+
+
+
+
+def _read_cis_deposit(*cache_paths: Path) -> pl.DataFrame:
+    """CIS.DEPOSIT = cisr1sa + cisr1fd stacked (SA first, FD last); KEEP ACCTNO CUSTNAME.
+    SAS MERGE (last wins) -> keep last row per ACCTNO, so an FD row overrides an SA row."""
+    frames = [
+        _read_pq(path, "CAST(ACCTNO AS BIGINT) AS ACCTNO, CUSTNAME", "TRUE")
+        for path in cache_paths
+    ]
+    return pl.concat(frames, how="vertical_relaxed").unique(
+        subset="ACCTNO", keep="last", maintain_order=True
+    )
+
+
+
+
+CIS_SA_CACHE = _load_cached(INPUT_CIS_DEPOSIT_SA_FILE, "CIS.DEPOSIT (SA)")
+CIS_FD_CACHE = _load_cached(INPUT_CIS_DEPOSIT_FD_FILE, "CIS.DEPOSIT (FD)")
+
+
+
+
+# DATA CISFD: KEEP ACCTNO CUSTNAME. CIS.DEPOSIT = cisr1sa + cisr1fd; SAS MERGE (last wins) -> keep last row per ACCTNO.
+cisfd = _read_cis_deposit(CIS_SA_CACHE, CIS_FD_CACHE)
+
+
+
+
+====================================
+
+print("Step 1: Deriving report date...")
+CTX = derive_report_context()
+REPTYEAR_I = int(CTX["reptyear"])
+REPTMON_I = int(CTX["reptmon"])
+REPTMON = CTX["reptmon"]
+REPTWEEK = CTX["nowk"]
+REPTYEAR2 = CTX["reptyear2"]
+print(f"  RDATE: {CTX['rdate']}  NOWK: {CTX['nowk']}")
+
+
+
+
+INPUT_CIS_DEPOSIT_SA_FILE   = CIS_DIR / f"cisr1sa{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (SA part)
+INPUT_CIS_DEPOSIT_FD_FILE   = CIS_DIR / f"cisr1fd{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (FD part)
+
+
+
+
+def _read_cis_deposit(*cache_paths: Path) -> pl.DataFrame:
+    """CIS.DEPOSIT = cisr1sa + cisr1fd stacked (SA first, FD last); KEEP ACCTNO CUSTNAME.
+    SAS MERGE (last wins) -> keep last row per ACCTNO, so an FD row overrides an SA row."""
+    frames = [
+        _read_pq(path, "CAST(ACCTNO AS BIGINT) AS ACCTNO, CUSTNAME", "TRUE")
+        for path in cache_paths
+    ]
+    return pl.concat(frames, how="vertical_relaxed").unique(
+        subset="ACCTNO", keep="last", maintain_order=True
+    )
+
+
+
+
+CIS_SA_CACHE = _load_cached(INPUT_CIS_DEPOSIT_SA_FILE, "CIS.DEPOSIT (SA)")
+CIS_FD_CACHE = _load_cached(INPUT_CIS_DEPOSIT_FD_FILE, "CIS.DEPOSIT (FD)")
+
+
+
+
+# DATA CISFD: KEEP ACCTNO CUSTNAME. CIS.DEPOSIT = cisr1sa + cisr1fd; SAS MERGE (last wins) -> keep last row per ACCTNO.
+cisfd = _read_cis_deposit(CIS_SA_CACHE, CIS_FD_CACHE)
 
 
 
