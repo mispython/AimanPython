@@ -61,7 +61,7 @@ def get_batch_date(source_system_cd: str = BATCH_SOURCE) -> date:
 
 
 def dated_output_name(report_id: str, reptdate: date) -> str:
-    """EIBMRB01@DDMMYY.TXT  (ask.py: EIBMRB01@%TODD.%TOMM.%TOYY..TXT)."""
+    """EIBMRB01@DDMMYY.TXT  (Example: EIBMRB01@%TODD.%TOMM.%TOYY..TXT)."""
     return f"{report_id}@{reptdate:%d%m%y}.TXT"
 
 
