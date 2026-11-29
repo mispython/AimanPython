@@ -12,6 +12,7 @@ Purpose : Loans in Arrears Report for HPCCD (Month-End Version)
 import os
 import gc
 import duckdb
+import tempfile
 import pandas as pd
 import polars as pl
 import pyarrow as pa
@@ -19,14 +20,25 @@ import pyarrow.parquet as pq
 from pathlib import Path
 from datetime import date, datetime, timedelta
 
-from REPTDATE import get_monthly_reptdate_values
-from input_date import get_latest_file
-
 # %INC PGM(PBBLNFMT);
 # PBBLNFMT is included at session level in the original SAS source, but no
 # PUT(var, fmt.) call anywhere in this program body traces to a
 # PBBLNFMT-defined format. No functions from PBBLNFMT.py are imported here
 # for that reason.
+
+# ============================================================================
+# CONTROL PATH
+# ============================================================================
+# Control files (report date = ctl_dwh_batch_dttm, SFTP login = ctl_dwh_sftp_info)
+CTL_DIR        = Path("/sasdata/dwh/control")
+CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
+CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
+BATCH_SOURCE   = "LN"          # SOURCE_SYSTEM_CD used for the report date
+TEMP_DIR       = None          # None = system temp; set a path if default temp is too small
+
+# SFTP target (cd "HPCC/LOANS IN ARREARS")
+DRR_HOST_DESC  = "Data Report Repository (DRR)"
+DRR_REMOTE_DIR = "HPCC/LOANS IN ARREARS"
 
 # ============================================================================
 # &HPD MACRO
@@ -44,7 +56,7 @@ LOANTEMP_FILE     = BASE_DIR / "loantemp.sas7bdat"
 INPUT_BRANCH_DIR  = Path("/sasdata/rawdata/lookup")
 INPUT_BRANCH_FILE = INPUT_BRANCH_DIR / "LKP_BRANCH"     # BRHFILE - static flat file
 
-OUTPUT_DIR      = Path("/host_pq/mis/output/ln/report/EIMAR")
+OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIMAR")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # # Testing Path
@@ -64,11 +76,84 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 CHUNK_ROWS = 500_000
 ROW_LIMIT  = int(os.environ.get("ROW_LIMIT", 0))   # 0 = no limit (test mode)
 
+
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def sas_to_parquet(src: Path, dst: Path, tag: str,
+                   chunk_rows: int = CHUNK_ROWS, row_limit: int = 0) -> None:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk."""
+    print(f"  [{tag}] Converting {src.name} -> temporary Parquet ...")
+    writer, schema = None, None
+    rows_read = 0
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            if row_limit:
+                if rows_read >= row_limit:
+                    break
+                chunk = chunk.iloc[: row_limit - rows_read].copy()
+            rows_read += len(chunk)
+            # Force text columns to string so an all-null first chunk doesn't lock a null type
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
+    print(f"  [{tag}] Done -- {rows_read:,} rows converted.")
+
+
+def get_sftp_info(host_desc: str) -> dict:
+    """Read SFTP_ID / SFTP_PW / HOST_IP for a HOST_DESC from ctl_dwh_sftp_info."""
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ("SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"):
+        ctl[col] = ctl[col].fillna("").astype(str).str.strip()
+    hit = ctl.loc[ctl["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"user": row["SFTP_ID"], "password": row["SFTP_PW"], "host": row["HOST_IP"]}
+
+
+def sftp_put(local_file: Path, remote_dir: str, remote_name: str,
+             host_desc: str = DRR_HOST_DESC, port: int = 22) -> None:
+    """Equivalent of: cd "<remote_dir>" ; PUT <local_file> <remote_name>."""
+    info = get_sftp_info(host_desc)
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    ssh.connect(hostname=info["host"], port=port, username=info["user"],
+                password=info["password"], timeout=60,
+                allow_agent=False, look_for_keys=False)
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            sftp.chdir(remote_dir)                 # fails if folder missing (same as JCL 'cd')
+            sftp.put(str(local_file), remote_name)
+            print(f"  SFTP OK : {local_file.name} -> {info['host']}:{remote_dir}/{remote_name}")
+        finally:
+            sftp.close()
+    finally:
+        ssh.close()
+
+
 # ============================================================================
 # REPORT PAGE CONFIGURATION
 # ============================================================================
 PAGE_SIZE     = 60   # lines per page (SAS default)
-HEADER_LINES  = 8     # NEWPAGE header block occupies 8 lines
+HEADER_LINES  = 8    # NEWPAGE header block occupies 8 lines
 LRECL_CCDTXT2 = 133
 
 CAT_TYPE_LABELS = {
@@ -85,24 +170,11 @@ CAT_TYPE_LABELS = {
 # ============================================================================
 print("Step 1: Deriving report date...")
 
-# -----------------------------------------------
-# reptdate_values = get_monthly_reptdate_values(year_format="%Y")
+# # Testing purposes
+# reptdate = date(2026, 7, 31)
 
-# RDATE    = reptdate_values.ddmmyy8      # PUT(REPTDATE, DDMMYY8.)
-# REPTYEAR = reptdate_values.reptyear     # PUT(REPTDATE, YEAR4.)
-# REPTMON  = reptdate_values.reptmon      # PUT(MONTH(REPTDATE), Z2.)
-# REPTDAY  = reptdate_values.reptday      # PUT(DAY(REPTDATE), Z2.)
-
-# _date_suffix = reptdate_values.reptdate.strftime("%y%m%d")   # yymmdd suffix
-# -----------------------------------------------
-
-# reptdate_values = get_reptdate_values(year_format="%Y")
-# reptdate        = reptdate_values.reptdate
-
-# reptdate = date.today() - timedelta(days=1)
-
-# Testing purposes
-reptdate = date(2026, 7, 31)
+# Report date from ctl_dwh_batch_dttm (SOURCE_SYSTEM_CD = LN)
+reptdate = get_batch_date(BATCH_SOURCE)
 
 RDATE    = reptdate.strftime("%d/%m/%y")   # &RDATE    : DDMMYY8.
 RDATE2   = reptdate.strftime("%y%m%d")     # &RDATE    : YYMMDD6.
@@ -110,10 +182,7 @@ REPTYEAR = reptdate.strftime("%Y")         # &REPTYEAR : YEAR4.  (unused downstr
 REPTMON  = reptdate.strftime("%m")         # &REPTMON  : Z2.     (unused downstream, kept for parity)
 REPTDAY  = reptdate.strftime("%d")         # &REPTDAY  : Z2.     (unused downstream, kept for parity)
 
-# CCDTXT2_FILE  = OUTPUT_DIR / f"CCDTXT2_{_date_suffix}.txt"
-# CCDTXT7A_FILE = OUTPUT_DIR / f"CCDTXT7A_{_date_suffix}.txt"
-
-CCDTXT2_FILE  = OUTPUT_DIR / f"CCDTXT2_{RDATE2}.txt"
+CCDTXT2_FILE  = OUTPUT_DIR / f"CCDTXT2_1_{RDATE2}.txt"
 CCDTXT7A_FILE = OUTPUT_DIR / f"CCDTXT7A_{RDATE2}.txt"
 
 print(f"  Report date : {RDATE}")
@@ -126,81 +195,17 @@ print(f"  CCDTXT7A    : {CCDTXT7A_FILE.name}")
 # ============================================================================
 print("\nStep 2: Resolving BNM.LOANTEMP input file...")
 
-bnm_path = INPUT_BNM_DIR / "loantemp.sas7bdat"
+bnm_path = LOANTEMP_FILE
 print(f"  BNM.LOANTEMP : {bnm_path.name}")
 
 # ============================================================================
-# HELPER: CACHE STAMP  (skip re-conversion if .sas7bdat hasn't changed)
+# STEP 3: CONVERT BNM.LOANTEMP TO A TEMPORARY PARQUET (deleted after the read)
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
+print("\nStep 3: Converting BNM.LOANTEMP to temporary Parquet...")
 
-# ============================================================================
-# HELPER: STREAM .sas7bdat -> PARQUET  (memory-efficient chunked conversion)
-# ============================================================================
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    """Convert a large .sas7bdat to Parquet in streaming chunks."""
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    writer    = None
-    schema    = None
-    total     = 0
-    rows_read = 0
-
-    reader = pd.read_sas(
-        sas_path,
-        encoding="latin1",
-        chunksize=CHUNK_ROWS,
-    )
-    for chunk in reader:
-        if ROW_LIMIT and rows_read >= ROW_LIMIT:
-            break
-        if ROW_LIMIT:
-            chunk = chunk.iloc[: ROW_LIMIT - rows_read]
-        rows_read += len(chunk)
-
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
-
-        if schema is None:
-            schema = table.schema
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        else:
-            cast_arrays = []
-            for field in schema:
-                col = table.column(field.name)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: Cannot cast '{field.name}' "
-                              f"from {col.type} to {field.type}: {e} — filling nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=schema)
-
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
-
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done — {total:,} rows cached.")
-
-# ============================================================================
-# STEP 3: CACHE BNM.LOANTEMP TO PARQUET
-# ============================================================================
-print("\nStep 3: Caching BNM.LOANTEMP to Parquet (if needed)...")
-
-BNM_CACHE = CACHE_DIR / f"{bnm_path.stem}.parquet"
-
-if not _cache_is_fresh(bnm_path, BNM_CACHE):
-    sas_to_parquet(bnm_path, BNM_CACHE, "BNM")
-else:
-    print("  [BNM] Cache fresh — skipping conversion.")
+_TMP_DIR  = tempfile.TemporaryDirectory(prefix="EIMAR101_", dir=TEMP_DIR)
+BNM_CACHE = Path(_TMP_DIR.name) / f"{bnm_path.stem}.parquet"
+sas_to_parquet(bnm_path, BNM_CACHE, "BNM", row_limit=ROW_LIMIT)
 
 # ----------------------------------------------------------------------
 # PROC SORT DATA=BNM.LOANTEMP OUT=LOAN; BY BRANCH ARREAR2; RUN;
@@ -289,6 +294,7 @@ loantem2 = con.execute(f"""
 """).pl()
 
 con.close()
+_TMP_DIR.cleanup()          # temporary Parquet no longer needed -> frees storage
 gc.collect()
 print(f"  LOANTEM2 rows: {len(loantem2):,}")
 
@@ -805,6 +811,14 @@ write_ccdtxt7a(loan7a_rows, CCDTXT7A_FILE)
 
 print(f"  CCDTXT7A written : {CCDTXT7A_FILE}")
 print(f"  Total rows       : {len(loan7a_rows):,}")
+
+# ============================================================================
+# STEP 10B: SFTP CCDTXT7A TO DRR
+# cd "HPCC/LOANS IN ARREARS" ; PUT SAP.PBB.CCDTXT7A CCDTXT7A.TXT
+# (CCDTXT2 is sent by EIMAR104, after the whole chain has appended to it)
+# ============================================================================
+print("\nStep 10B: SFTP CCDTXT7A to DRR...")
+sftp_put(CCDTXT7A_FILE, DRR_REMOTE_DIR, "CCDTXT7A.TXT")   # local dated -> remote fixed
 
 # ============================================================================
 # STEP 11: RESULTS SUMMARY  (printed to terminal)
