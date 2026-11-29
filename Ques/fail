@@ -1,167 +1,706 @@
-import duckdb
-import pandas as pd
-import paramiko
-import polars as pl
-import pyarrow as pa
-import pyarrow.parquet as pq
+# Input paths - CURRENT and OVERDRAFT come from the same source files for both banks.
+# The bank is separated by ENTITY_CD inside the loader functions:
+#   PBB  report : ENTITY_CD != 'PIBB'
+#   PIBB report : ENTITY_CD  = 'PIBB'
+# INPUT_PBB_CURRENT  = INPUT_DIR / "dp_ca" / f"ca{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+# INPUT_PBB_OVERDFT  = INPUT_DIR / "dp_lm" / f"lm{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+# INPUT_PIBB_CURRENT = INPUT_DIR / "idp_ca" / f"ica{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+# INPUT_PIBB_OVERDFT = INPUT_DIR / "idp_lm" / f"ilm{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+INPUT_CURRENT_FILE = INPUT_DIR / f"intg_dp_acct_current_m{REPTMON}.sas7bdat"
+INPUT_OVERDFT_FILE = INPUT_DIR / f"intg_dp_acct_overdft_m{REPTMON}.sas7bdat"
+
+INPUT_PBB_CURRENT  = INPUT_CURRENT_FILE    # ENTITY_CD != 'PIBB'
+INPUT_PBB_OVERDFT  = INPUT_OVERDFT_FILE    # ENTITY_CD != 'PIBB'
+INPUT_PIBB_CURRENT = INPUT_CURRENT_FILE    # ENTITY_CD  = 'PIBB'
+INPUT_PIBB_OVERDFT = INPUT_OVERDFT_FILE    # ENTITY_CD  = 'PIBB'
 
 
 
 
-SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+def _build_entity_condition(is_islamic: bool, column: str = "ENTITY_CD") -> str:
+    """Return the ENTITY_CD filter used to separate PBB from PIBB.
 
-
-def get_sftp_info(host_desc: str):
+        PBB  : ENTITY_CD != 'PIBB'  (NULL/blank ENTITY_CD is kept, same as SAS missing != 'PIBB')
+        PIBB : ENTITY_CD  = 'PIBB'
     """
-    Read one SFTP configuration row directly from the DWH control file
-    (ctl_dwh_sftp_info.sas7bdat) for the given HOST_DESC.
+    expr = f"TRIM(COALESCE(CAST({column} AS VARCHAR), ''))"
+    if is_islamic:
+        return f"{expr} = 'PIBB'"
+    return f"{expr} <> 'PIBB'"
 
-    Returns (sftp_id, sftp_pw, host_ip, host_key).
+
+
+
+def _load_current_accounts(
+    con: duckdb.DuckDBPyConnection,
+    current_file: Path,
+    odplan_filter,
+    is_islamic: bool,
+) -> pd.DataFrame:
+    """Load and filter current accounts from .sas7bdat.
+
+    SAS equivalent:
+        DATA CURRENT;
+            KEEP ACCTNO BALANCE CRI;
+            SET  DEPOSIT.CURRENT;
+            IF   DEPTYPE  IN ('D','N');
+            IF   APPRLIMT GT 1;
+            IF   ODPLAN IN (100,101,102,103,104,105);  -- or = 106 for PIBB
+            IF   CURBAL LT 0 THEN BALANCE=(-1)*CURBAL;
+            ELSE DO; BALANCE=CURBAL; CRI='CR'; END;
+
+    The same input file serves both banks; ENTITY_CD separates them
+    (PBB: != 'PIBB', PIBB: = 'PIBB').
     """
-    if not SFTP_CONTROL_FILE.exists():
-        raise FileNotFoundError(
-            f"SFTP control file not found: {SFTP_CONTROL_FILE}"
-        )
-
-    ctl = pd.read_sas(str(SFTP_CONTROL_FILE), format="sas7bdat", encoding="latin1")
-    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
-
-    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
-    missing_columns = sorted(required.difference(ctl.columns))
-    if missing_columns:
-        raise RuntimeError(
-            "SFTP control file is missing columns: " + ", ".join(missing_columns)
-        )
-
-    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
-    rows = ctl[descriptions.eq(host_desc)]
-    if len(rows) != 1:
-        raise RuntimeError(
-            f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}"
-        )
-
-    row = rows.iloc[0]
-
-    # SAS character values can contain fixed-width padding.
-    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
-    sftp_id = clean(row["SFTP_ID"])
-    sftp_pw = clean(row["SFTP_PW"])
-    host_ip = clean(row["HOST_IP"])
-    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
-
-    empty_values = [
-        name for name, value in (
-            ("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)
-        ) if not value
-    ]
-    if empty_values:
-        raise RuntimeError(
-            f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}"
-        )
-
-    return sftp_id, sftp_pw, host_ip, host_key
+    current_df = _read_sas7bdat(current_file)
+    if "ENTITY_CD" not in current_df.columns:
+        raise ValueError(f"{current_file.name} is missing required column: ENTITY_CD")
+    con.register('current_raw', current_df.to_pandas())
+    odplan_condition = _build_odplan_condition(odplan_filter)
+    entity_condition = _build_entity_condition(is_islamic)
+    current = con.execute(f"""
+        SELECT
+            ACCTNO,
+            CASE
+                WHEN CURBAL < 0 THEN (-1) * CURBAL
+                ELSE CURBAL
+            END AS BALANCE,
+            CASE
+                WHEN CURBAL >= 0 THEN 'CR'
+                ELSE NULL
+            END AS CRI
+        FROM current_raw
+        WHERE DEPTYPE IN ('D', 'N')
+          AND APPRLIMT > 1
+          AND {odplan_condition}
+          AND {entity_condition}
+    """).df()
+    con.register('current', current)
+    return current
 
 
 
 
-REPTDATE  = get_batch_date(BATCH_SOURCE)
+def _load_overdraft_data(
+    con: duckdb.DuckDBPyConnection,
+    overdft_file: Path,
+    is_islamic: bool,
+) -> pd.DataFrame:
+    """Load and filter overdraft data from .sas7bdat, enrich with NAME via left-join.
 
+    SAS equivalent:
+        DATA OVDR;
+            KEEP ACCTNO BRANCH LMTBASER LMTRATE LMTAMT LMTCOLL
+                 NAME APPRLIMT ODSTATUS;
+            SET  ODLIMIT.OVERDFT;
+            IF   APPRLIMT GT 1;
+            IF   LMTTYPE IN ('Y','A');
+        PROC SORT DATA=OVDR; BY ACCTNO;
 
+        DATA OVDR2; SET OVDR; BY ACCTNO;
+            IF FIRST.ACCTNO THEN RCNT=1;
+            OUTPUT; RCNT+1;
+            IF LAST.ACCTNO THEN RCNT=0;
 
+        DATA OVDR1; SET OVDR2;
+            IF (1<=RCNT<=5) THEN OUTPUT;
 
-# Static filename: original SAP.PIBB.EIWIBT1C.TEXT dataset name carries no date
-OUTPUT_FILE = OUTPUT_DIR / "EIWIBT1C.txt"
+    The same input file serves both banks; ENTITY_CD separates them
+    (PBB: != 'PIBB', PIBB: = 'PIBB').
 
-# ------------------------------------------------------------
-# SFTP CONFIGURATION (DRR - Data Report Repository System)
-# From FTPIBT1C JCL (RUNSFTP step, DRR#SFTP):
-#   cd "FD-BNM REPORTING/PIBB/BNM RPTG"
-#   PUT //SAP.PIBB.EIWIBT1C.TEXT  EIWIBT1C%ODD.%OMM..TXT
-# ------------------------------------------------------------
-DRR_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in ctl_dwh_sftp_info
-DRR_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
-DRR_REMOTE_PREFIX = "EIWIBT1C"
-
-# Earlier FTP step (commented out in the original JCL): TEXTFILE\FIN directory
-# FIN_REMOTE_DIR = "TEXTFILE/FIN"
-# PUT //SAP.PIBB.EIWIBT1C.TEXT  EIWIBT1C%ODD.%OMM..TXT
-
-
-
-
-# ============================================================
-# SFTP UPLOAD TO DRR
-# ============================================================
-def drr_remote_filename() -> str:
-    """EIWIBT1C%ODD.%OMM..TXT -> EIWIBT1C + DD + MM + .TXT
-    (day and month taken from the SAS batch date, REPTDAY / REPTMON)."""
-    return f"{DRR_REMOTE_PREFIX}{REPTDAY}{REPTMON}.TXT"
-
-
-def sftp_upload_to_drr(local_path: Path, remote_name: str) -> None:
-    """Upload the report text file to the DRR server.
-
-    Equivalent of the JCL RUNSFTP step (lzopts notrim, mode=text): the file is
-    already written as fixed 150-byte records, so it is uploaded as-is and
-    trailing blanks are preserved.
+    RCNT assignment replicates SAS BY-group row numbering:
+        - Resets to 1 on FIRST.ACCTNO
+        - Increments by 1 after each OUTPUT
+        - Resets to 0 on LAST.ACCTNO
+    Only rows with RCNT between 1 and 5 (inclusive) are kept.
+    Accounts whose ACCTNO does not appear in stg_dp_limit will have NAME = ''.
     """
-    if not local_path.exists():
-        raise FileNotFoundError(f"Output file to upload not found: {local_path}")
+    ovdr_df = _read_sas7bdat(overdft_file)
+    if "ENTITY_CD" not in ovdr_df.columns:
+        raise ValueError(f"{overdft_file.name} is missing required column: ENTITY_CD")
 
-    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(DRR_HOST_DESC)
+    # Tag each row with its original file position BEFORE any filter or sort.
+    # SAS PROC SORT is a stable sort, so rows with the same ACCTNO retain their
+    # original file sequence. Tagging before the ENTITY_CD filter keeps that order intact.
+    ovdr_pd = ovdr_df.to_pandas()
+    ovdr_pd["_ROW_NUM"] = range(len(ovdr_pd))
+    con.register('ovdr_raw', ovdr_pd)
 
-    ssh = paramiko.SSHClient()
-    # HOST_KEY in ctl_dwh_sftp_info is blank for the DRR row, so host-key
-    # pinning is not possible; the missing-key policy is auto-add.
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    entity_condition = _build_entity_condition(is_islamic, "o.ENTITY_CD")
 
-    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
-    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw, timeout=30)
+    # Filter + join NAME, then sort by (ACCTNO, _ROW_NUM) to replicate SAS stable sort
+    ovdr = con.execute(f"""
+        SELECT
+            o.ACCTNO,
+            o.BRANCH,
+            o.LMTBASER,
+            o.LMTRATE,
+            o.LMTAMT,
+            o.LMTCOLL,
+            o.APPRLIMT,
+            o.ODSTATUS,
+            o._ROW_NUM,
+            COALESCE(c.NAME, '') AS NAME
+        FROM ovdr_raw o
+        LEFT JOIN custname_lookup c
+            ON o.ACCTNO = c.ACCTNO
+        WHERE o.APPRLIMT > 1
+          AND o.LMTTYPE IN ('Y', 'A')
+          AND {entity_condition}
+        ORDER BY o.ACCTNO, o._ROW_NUM
+    """).df()
+
+    # SAS BY-group RCNT on stable-sorted data: resets to 1 on FIRST.ACCTNO,
+    # increments after each OUTPUT. sort=False preserves ORDER BY applied above.
+    ovdr["RCNT"] = ovdr.groupby("ACCTNO", sort=False).cumcount() + 1
+    ovdr = ovdr[ovdr["RCNT"] <= 5].drop(columns=["_ROW_NUM"]).reset_index(drop=True)
+
+    con.register('ovdr', ovdr)
+    return ovdr
+
+
+
+
+        current = _load_current_accounts(con, current_file, odplan_filter, is_islamic)
+
+
+
+
+        ovdr = _load_overdraft_data(con, overdft_file, is_islamic)
+
+
+
+
+=============================
+
+def _merge_current_with_overdraft(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Merge CURRENT (IN=A) with ODMERG and null-coalesce limit/rate fields.
+
+    SAS equivalent:
+        DATA OVDRM;
+            MERGE CURRENT(IN=A) ODMERG; BY ACCTNO;
+            IF A;
+            IF LIMIT2=. THEN LIMIT2=0;
+            ...
+            NOACCT=1;
+            IF FIRST.ACCTNO THEN LIMITS=0;
+            LIMITS=SUM(LIMIT1,LIMIT2,LIMIT3,LIMIT4,LIMIT5);
+
+    IF A keeps every CURRENT account (LEFT JOIN). LIMIT1 / RATE1 are NOT defaulted
+    in SAS, so they stay missing for accounts with no overdraft record.
+    """
+    ovdrm = con.execute("""
+        SELECT
+            c.ACCTNO,
+            c.BALANCE,
+            c.CRI,
+
+            o.BRANCH,
+            o.LMTBASER,
+            o.NAME,
+            o.ODSTATUS,
+            o.APPRLIMT,
+
+            -- LIMIT 1 / RATE 1: left missing when there is no overdraft record (as SAS)
+            o.LIMIT1                AS LIMIT1,
+            o.RATE1                 AS RATE1,
+            COALESCE(o.COLL1,  '')  AS COLL1,
+
+            -- LIMIT 2
+            COALESCE(o.LIMIT2, 0)   AS LIMIT2,
+            COALESCE(o.RATE2,  0.0) AS RATE2,
+            COALESCE(o.COLL2,  '')  AS COLL2,
+
+            -- LIMIT 3
+            COALESCE(o.LIMIT3, 0)   AS LIMIT3,
+            COALESCE(o.RATE3,  0.0) AS RATE3,
+            COALESCE(o.COLL3,  '')  AS COLL3,
+
+            -- LIMIT 4
+            COALESCE(o.LIMIT4, 0)   AS LIMIT4,
+            COALESCE(o.RATE4,  0.0) AS RATE4,
+            COALESCE(o.COLL4,  '')  AS COLL4,
+
+            -- LIMIT 5
+            COALESCE(o.LIMIT5, 0)   AS LIMIT5,
+            COALESCE(o.RATE5,  0.0) AS RATE5,
+            COALESCE(o.COLL5,  '')  AS COLL5,
+
+            -- SAS: LIMITS = SUM(LIMIT1,...,LIMIT5)  (SAS SUM treats missing as 0)
+            (
+                COALESCE(o.LIMIT1, 0) +
+                COALESCE(o.LIMIT2, 0) +
+                COALESCE(o.LIMIT3, 0) +
+                COALESCE(o.LIMIT4, 0) +
+                COALESCE(o.LIMIT5, 0)
+            ) AS LIMITS,
+
+            1 AS NOACCT
+
+        FROM current c
+        LEFT JOIN odmerg o
+            ON c.ACCTNO = o.ACCTNO
+    """).df()
+
+    con.register('ovdrm', ovdrm)
+    return ovdrm
+
+
+
+
+            CASE
+                WHEN BRANCH IS NULL THEN '000'
+                WHEN BRANCH < 10  THEN '00' || CAST(CAST(BRANCH AS INTEGER) AS VARCHAR)
+                WHEN BRANCH < 100 THEN '0'  || CAST(CAST(BRANCH AS INTEGER) AS VARCHAR)
+                ELSE CAST(CAST(BRANCH AS INTEGER) AS VARCHAR)
+            END AS BRN
+
+
+
+
+def _num_or_dot(value, width: int, decimals: int, comma: bool = False) -> str:
+    """Right-justified number; SAS prints a missing numeric as '.'."""
+    if value is None or pd.isna(value):
+        return f"{'.':>{width}}"
+    return f"{float(value):>{width}{',' if comma else ''}.{decimals}f}"
+
+
+
+
+f"{_num_or_dot(row['LMTBASER'], 7, 2)}"
+
+
+
+
+f"{_num_or_dot(row['APPRLIMT'], 14, 2, True)}"
+
+
+
+
+f"{_num_or_dot(row['LIMIT1'], 14, 2, True)}"
+
+
+
+
+	f"{_num_or_dot(row['RATE1'], 7, 2)}"
+
+
+
+
+===================================
+
+"""
+Program : EIBMODLM.py
+Purpose : Report on Accounts with Overdraft Limits
+          Generates two reports:
+            1. Public Bank Berhad - Accounts with OD Limits (ODPLAN 100-105)
+            2. Public Islamic Bank Berhad - Accounts with CLF-i Limits (ODPLAN 106)
+          CURRENT and OVERDRAFT inputs are shared by both reports and separated
+          by ENTITY_CD (PBB: != 'PIBB', PIBB: = 'PIBB'). NAME is read directly
+          from the overdraft input.
+"""
+
+
+
+
+# Input paths - CURRENT and OVERDRAFT come from the same source files for both banks.
+# The bank is separated by ENTITY_CD inside the loader functions:
+#   PBB  report : ENTITY_CD != 'PIBB'
+#   PIBB report : ENTITY_CD  = 'PIBB'
+# INPUT_PBB_CURRENT  = INPUT_DIR / "dp_ca" / f"ca{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+# INPUT_PBB_OVERDFT  = INPUT_DIR / "dp_lm" / f"lm{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+# INPUT_PIBB_CURRENT = INPUT_DIR / "idp_ca" / f"ica{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+# INPUT_PIBB_OVERDFT = INPUT_DIR / "idp_lm" / f"ilm{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+INPUT_CURRENT_FILE = INPUT_DIR / f"intg_dp_acct_current_m{REPTMON}.sas7bdat"
+INPUT_OVERDFT_FILE = INPUT_DIR / f"intg_dp_acct_overdft_m{REPTMON}.sas7bdat"
+
+INPUT_PBB_CURRENT  = INPUT_CURRENT_FILE    # ENTITY_CD != 'PIBB'
+INPUT_PBB_OVERDFT  = INPUT_OVERDFT_FILE    # ENTITY_CD != 'PIBB'
+INPUT_PIBB_CURRENT = INPUT_CURRENT_FILE    # ENTITY_CD  = 'PIBB'
+INPUT_PIBB_OVERDFT = INPUT_OVERDFT_FILE    # ENTITY_CD  = 'PIBB'
+
+
+
+
+_REQUIRED_INPUTS = {
+    "Current Accounts" : INPUT_CURRENT_FILE,
+    "Overdraft Data"   : INPUT_OVERDFT_FILE,
+}
+
+
+
+
+def _build_entity_condition(is_islamic: bool, column: str = "ENTITY_CD") -> str:
+    """Return the ENTITY_CD filter used to separate PBB from PIBB.
+
+        PBB  : ENTITY_CD != 'PIBB'  (NULL/blank ENTITY_CD is kept, same as SAS missing != 'PIBB')
+        PIBB : ENTITY_CD  = 'PIBB'
+    """
+    expr = f"TRIM(COALESCE(CAST({column} AS VARCHAR), ''))"
+    if is_islamic:
+        return f"{expr} = 'PIBB'"
+    return f"{expr} <> 'PIBB'"
+
+
+
+
+def _safe_text(value, length) -> str:
+    if value is None or pd.isna(value):
+        return ''
+    return str(value)[:length]
+
+
+def _num_or_dot(value, width: int, decimals: int, comma: bool = False) -> str:
+    """Right-justified number; SAS prints a missing numeric as '.'."""
+    if value is None or pd.isna(value):
+        return f"{'.':>{width}}"
+    return f"{float(value):>{width}{',' if comma else ''}.{decimals}f}"
+
+
+
+
+def _load_current_accounts(
+    con: duckdb.DuckDBPyConnection,
+    current_file: Path,
+    odplan_filter,
+    is_islamic: bool,
+) -> pd.DataFrame:
+    """Load and filter current accounts from .sas7bdat.
+
+    SAS equivalent:
+        DATA CURRENT;
+            KEEP ACCTNO BALANCE CRI;
+            SET  DEPOSIT.CURRENT;
+            IF   DEPTYPE  IN ('D','N');
+            IF   APPRLIMT GT 1;
+            IF   ODPLAN IN (100,101,102,103,104,105);  -- or = 106 for PIBB
+            IF   CURBAL LT 0 THEN BALANCE=(-1)*CURBAL;
+            ELSE DO; BALANCE=CURBAL; CRI='CR'; END;
+
+    ENTITY_CD separates the banks (PBB: != 'PIBB', PIBB: = 'PIBB').
+    """
+    current_df = _read_sas7bdat(current_file)
+    if "ENTITY_CD" not in current_df.columns:
+        raise ValueError(f"{current_file.name} is missing required column: ENTITY_CD")
+    con.register('current_raw', current_df.to_pandas())
+    odplan_condition = _build_odplan_condition(odplan_filter)
+    entity_condition = _build_entity_condition(is_islamic)
+    current = con.execute(f"""
+        SELECT
+            ACCTNO,
+            CASE
+                WHEN CURBAL < 0 THEN (-1) * CURBAL
+                ELSE CURBAL
+            END AS BALANCE,
+            CASE
+                WHEN CURBAL >= 0 THEN 'CR'
+                ELSE NULL
+            END AS CRI
+        FROM current_raw
+        WHERE DEPTYPE IN ('D', 'N')
+          AND APPRLIMT > 1
+          AND {odplan_condition}
+          AND {entity_condition}
+    """).df()
+    con.register('current', current)
+    return current
+
+
+
+
+def _load_overdraft_data(
+    con: duckdb.DuckDBPyConnection,
+    overdft_file: Path,
+    is_islamic: bool,
+) -> pd.DataFrame:
+    """Load and filter overdraft data from .sas7bdat.
+
+    SAS equivalent:
+        DATA OVDR;
+            KEEP ACCTNO BRANCH LMTBASER LMTRATE LMTAMT LMTCOLL
+                 NAME APPRLIMT ODSTATUS;
+            SET  ODLIMIT.OVERDFT;
+            IF   APPRLIMT GT 1;
+            IF   LMTTYPE IN ('Y','A');
+        PROC SORT DATA=OVDR; BY ACCTNO;
+
+        DATA OVDR2; SET OVDR; BY ACCTNO;
+            IF FIRST.ACCTNO THEN RCNT=1;
+            OUTPUT; RCNT+1;
+            IF LAST.ACCTNO THEN RCNT=0;
+
+        DATA OVDR1; SET OVDR2;
+            IF (1<=RCNT<=5) THEN OUTPUT;
+
+    NAME is read directly from the overdraft input.
+    ENTITY_CD separates the banks (PBB: != 'PIBB', PIBB: = 'PIBB').
+    Only rows with RCNT between 1 and 5 (inclusive) are kept.
+    """
+    ovdr_df = _read_sas7bdat(overdft_file)
+    if "ENTITY_CD" not in ovdr_df.columns:
+        raise ValueError(f"{overdft_file.name} is missing required column: ENTITY_CD")
+
+    # Tag each row with its original file position BEFORE any filter or sort.
+    # SAS PROC SORT is a stable sort, so rows with the same ACCTNO retain their
+    # original file sequence.
+    ovdr_pd = ovdr_df.to_pandas()
+    ovdr_pd["_ROW_NUM"] = range(len(ovdr_pd))
+    con.register('ovdr_raw', ovdr_pd)
+
+    entity_condition = _build_entity_condition(is_islamic)
+
+    ovdr = con.execute(f"""
+        SELECT
+            ACCTNO,
+            BRANCH,
+            LMTBASER,
+            LMTRATE,
+            LMTAMT,
+            LMTCOLL,
+            APPRLIMT,
+            ODSTATUS,
+            _ROW_NUM,
+            COALESCE(NAME, '') AS NAME
+        FROM ovdr_raw
+        WHERE APPRLIMT > 1
+          AND LMTTYPE IN ('Y', 'A')
+          AND {entity_condition}
+        ORDER BY ACCTNO, _ROW_NUM
+    """).df()
+
+    # SAS BY-group RCNT on stable-sorted data: resets to 1 on FIRST.ACCTNO,
+    # increments after each OUTPUT. sort=False preserves ORDER BY applied above.
+    ovdr["RCNT"] = ovdr.groupby("ACCTNO", sort=False).cumcount() + 1
+    ovdr = ovdr[ovdr["RCNT"] <= 5].drop(columns=["_ROW_NUM"]).reset_index(drop=True)
+
+    con.register('ovdr', ovdr)
+    return ovdr
+
+
+
+
+def _merge_current_with_overdraft(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Merge CURRENT (IN=A) with ODMERG and null-coalesce limit/rate fields.
+
+    SAS equivalent:
+        DATA OVDRM;
+            MERGE CURRENT(IN=A) ODMERG; BY ACCTNO;
+            IF A;
+            IF LIMIT2=. THEN LIMIT2=0;
+            ...
+            NOACCT=1;
+            LIMITS=SUM(LIMIT1,LIMIT2,LIMIT3,LIMIT4,LIMIT5);
+
+    IF A keeps every CURRENT account (LEFT JOIN). LIMIT1 / RATE1 are NOT defaulted
+    in SAS, so they stay missing for accounts with no overdraft record.
+    """
+    ovdrm = con.execute("""
+        SELECT
+            c.ACCTNO,
+            c.BALANCE,
+            c.CRI,
+
+            o.BRANCH,
+            o.LMTBASER,
+            o.NAME,
+            o.ODSTATUS,
+            o.APPRLIMT,
+
+            o.LIMIT1                AS LIMIT1,
+            o.RATE1                 AS RATE1,
+            COALESCE(o.COLL1,  '')  AS COLL1,
+
+            COALESCE(o.LIMIT2, 0)   AS LIMIT2,
+            COALESCE(o.RATE2,  0.0) AS RATE2,
+            COALESCE(o.COLL2,  '')  AS COLL2,
+
+            COALESCE(o.LIMIT3, 0)   AS LIMIT3,
+            COALESCE(o.RATE3,  0.0) AS RATE3,
+            COALESCE(o.COLL3,  '')  AS COLL3,
+
+            COALESCE(o.LIMIT4, 0)   AS LIMIT4,
+            COALESCE(o.RATE4,  0.0) AS RATE4,
+            COALESCE(o.COLL4,  '')  AS COLL4,
+
+            COALESCE(o.LIMIT5, 0)   AS LIMIT5,
+            COALESCE(o.RATE5,  0.0) AS RATE5,
+            COALESCE(o.COLL5,  '')  AS COLL5,
+
+            (
+                COALESCE(o.LIMIT1, 0) +
+                COALESCE(o.LIMIT2, 0) +
+                COALESCE(o.LIMIT3, 0) +
+                COALESCE(o.LIMIT4, 0) +
+                COALESCE(o.LIMIT5, 0)
+            ) AS LIMITS,
+
+            1 AS NOACCT
+
+        FROM current c
+        LEFT JOIN odmerg o
+            ON c.ACCTNO = o.ACCTNO
+    """).df()
+
+    con.register('ovdrm', ovdrm)
+    return ovdrm
+
+
+
+
+def _format_branch_codes(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Format BRANCH as zero-padded 3-character BRN string, then sort by BRN, ACCTNO.
+
+    SAS equivalent:
+        DATA BRNREF; SET OVDRM; BY BRANCH;
+            LENGTH BRH1 $1. BRH2 $2. BRH3 BRN $3.;
+            SELECT;
+                WHEN (BRANCH < 10)       BRN='00'||TRIM(BRH1);
+                WHEN (9 < BRANCH < 100)  BRN='0'||TRIM(BRH2);
+                WHEN (BRANCH > 99)       BRN=TRIM(BRH3);
+            END;
+        PROC SORT DATA=BRNREF; BY BRN ACCTNO;
+    """
+    return con.execute("""
+        SELECT *,
+            CASE
+                WHEN BRANCH IS NULL THEN '000'
+                WHEN BRANCH < 10  THEN '00' || CAST(CAST(BRANCH AS INTEGER) AS VARCHAR)
+                WHEN BRANCH < 100 THEN '0'  || CAST(CAST(BRANCH AS INTEGER) AS VARCHAR)
+                ELSE CAST(CAST(BRANCH AS INTEGER) AS VARCHAR)
+            END AS BRN
+        FROM ovdrm
+        ORDER BY BRN, ACCTNO
+    """).df()
+
+
+
+
+def _build_detail_line(row, show_brn: bool = True) -> str:
+    """Build primary detail line for one account row."""
+    brn_value = _format_brn(row['BRN']) if show_brn else ""
+
+    return (
+        f"   {brn_value:<5}"
+        f"{_safe_int(row['ACCTNO']):<12}"
+        f"{_safe_text(row['NAME'], 24):<25}"
+        f"{_num_or_dot(row['LMTBASER'], 7, 2)}"
+        f"  {_safe_text(row['ODSTATUS'], 2):<5}"
+        f"{_safe_float(row['BALANCE']):>14,.2f}"
+        f"  {_safe_text(row['CRI'], 2):<2}"
+        f"{_num_or_dot(row['APPRLIMT'], 14, 2, True)}"
+        f"{_num_or_dot(row['LIMIT1'], 14, 2, True)}"
+        f"{_num_or_dot(row['RATE1'], 7, 2)}"
+        f"{_safe_text(row['COLL1'], 5):>7}"
+        f"{_safe_float(row['LIMIT2']):>14,.2f}\n"
+    )
+
+
+
+
+def generate_od_report(
+    current_file: Path,
+    overdft_file: Path,
+    output_file: Path,
+    is_islamic: bool = False,
+    odplan_filter=None,
+) -> bool:
+    """
+    Generate overdraft limit report.
+
+    CURRENT and OVERDRAFT inputs are shared by both banks and separated by ENTITY_CD:
+        PBB  (is_islamic=False) : ENTITY_CD != 'PIBB'
+        PIBB (is_islamic=True)  : ENTITY_CD  = 'PIBB'
+    NAME is taken directly from the overdraft input.
+
+    Args:
+        current_file:   Path to current accounts .sas7bdat file
+        overdft_file:   Path to overdraft .sas7bdat file
+        output_file:    Path to output report .txt file
+        is_islamic:     Boolean indicating if this is Islamic bank report
+        odplan_filter:  List of ODPLAN codes or single value
+
+    Returns:
+        True if the report was generated successfully, False otherwise.
+    """
+    print(f"\n{'=' * 70}")
+    print(f"Generating {'Islamic Bank CLF-i' if is_islamic else 'Public Bank OD'} Limits Report")
+    print(f"{'=' * 70}")
+    print(f"\nReport Date: {REPORT_DATE}")
+
+    # A fresh in-memory DuckDB connection is created for every report run
+    # so that registered tables from the previous run cannot bleed through.
+    con = duckdb.connect(database=':memory:')
+
     try:
-        sftp = ssh.open_sftp()
-        try:
-            try:
-                sftp.chdir(DRR_REMOTE_DIR)
-            except IOError:
-                raise RuntimeError(
-                    f"Remote DRR folder '{DRR_REMOTE_DIR}' not found"
-                )
+        print("\nStep 1: Processing current accounts...")
+        current = _load_current_accounts(con, current_file, odplan_filter, is_islamic)
+        print(f"Current accounts: {len(current):,}")
 
-            print(f"  SFTP upload: {local_path.name} -> {DRR_REMOTE_DIR}/{remote_name}")
-            sftp.put(str(local_path), remote_name)
+        print("\nStep 2: Processing overdraft data...")
+        ovdr = _load_overdraft_data(con, overdft_file, is_islamic)
+        print(f"Overdraft records: {len(ovdr):,}")
 
-            local_size = local_path.stat().st_size
-            remote_size = sftp.stat(remote_name).st_size
-            if remote_size != local_size:
-                raise RuntimeError(
-                    f"Upload size mismatch for {remote_name}: "
-                    f"local={local_size}, remote={remote_size}"
-                )
-        finally:
-            sftp.close()
+        print("\nStep 3: Building limit slots (ODS1..ODS5 -> ODMERG)...")
+        odmerg = _build_odmerg(con)
+        print(f"Accounts with limit slots built: {len(odmerg):,}")
+
+        print("\nStep 4: Merging current accounts with overdraft data...")
+        ovdrm = _merge_current_with_overdraft(con)
+        print(f"Merged records: {len(ovdrm):,}")
+
+        print("\nStep 5: Formatting branch codes...")
+        brnref = _format_branch_codes(con)
+        print(f"Final records with branch codes: {len(brnref):,}")
+
+        print("\nStep 6: Generating report...")
+        _write_report_file(brnref, output_file, is_islamic, REPORT_DATE)
+        print(f"Report saved: {output_file}")
+
+        print("\nReport Statistics:")
+        print(f"  Total Accounts : {len(brnref):,}")
+        print(f"  Total Branches : {brnref['BRN'].nunique()}")
+        if len(brnref) > 0:
+            print(f"  Total Approved Limits  : {brnref['APPRLIMT'].sum():,.2f}")
+            print(f"  Total Operative Limits : {brnref['LIMITS'].sum():,.2f}")
+
+        print(f"\n========== PREVIEW: {output_file.name} ==========\n")
+        with open(output_file, 'r', encoding='utf-8') as f:
+            print(f.read())
+        print(f"========== END PREVIEW ==========\n")
+
+        return True
+
+    except Exception as e:
+        print(f"\n[ERROR] Report generation failed for {output_file.name}: {type(e).__name__}: {e}")
+        return False
+
     finally:
-        ssh.close()
-    print("  DRR upload complete.")
+        con.close()
 
 
 
 
-    output_path = OUTPUT_FILE
-    write_report(output_path, all_lines)
+=========================
 
-    print(f"Output written to: {output_path}")
-    # print()
-    # for ctrl, text in all_lines:
-    #     print(text)
-
-    # FTPIBT1C: send SAP.PIBB.EIWIBT1C.TEXT to DRR
-    print("\nUploading report to DRR via SFTP...")
-    sftp_upload_to_drr(output_path, drr_remote_filename())
+                WHEN BRANCH IS NULL THEN '00.'
 
 
 
 
-  SFTP      -> DRR "FD-BNM REPORTING/PIBB/BNM RPTG" as EIWIBT1C<DD><MM>.TXT (FTPIBT1C)
+def _format_brn(value) -> str:
+    """Format branch code safely as 3-character string.
+
+    Numeric branches are zero-padded to 3 digits. The SAS missing-branch label
+    ('00.', produced when BRANCH is missing) is returned unchanged.
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.endswith(".0"):
+        text = text[:-2]
+    if text.isdigit():
+        return text.zfill(3)[-3:]
+    return text[:3]
 
 
 
