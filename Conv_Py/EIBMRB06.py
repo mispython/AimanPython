@@ -7,8 +7,7 @@ Dependency:
     %INC PGM(PBBELF) -> from PBBELF import format_brchcd   (BRABBR=PUT(BRANCH,BRCHCD.))
 
 Physical inputs (each cached to Parquet independently):
-    MISFD.FCYFD&REPTMON&NOWK&REPTYEAR2 (SAP.PBB.FCFD) - deterministic name from report-date tokens,
-                                                        so input_date.get_latest_file() is not used
+    MISFD.FCYFD&REPTMON&NOWK&REPTYEAR2 (SAP.PBB.FCFD)
     CIS.DEPOSIT (SAP.PBB.CRM.CISBEXT)
 
 Output:
@@ -28,32 +27,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from PBBELF import format_brchcd
-from REPTDATE import get_reptdate_values
-
-# ============================================================================
-# PATH CONFIGURATION
-# ============================================================================
-# Production Path
-CIS_DIR                 = Path("/sas/cis/dwh/enrichment")
-INPUT_CIS_DEPOSIT_FILE  = CIS_DIR / f"enrh_cis_cust_info.sas7bdat"      # CIS.DEPOSIT
-INPUT_MISFD_DIR         = Path("/dwh/dp_fcy")                           # //MISFD DD SAP.PBB.FCFD
-
-OUTPUT_DIR = Path("/host_pq/mis/output/deposit/EIBMRBDP")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_FILE = OUTPUT_DIR / "EIBMRB06.txt"                # //SASLIST DD SAP.PBB.EIBMRB06
-
-# # Testing Path
-# BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-# STG_DIR  = Path("/stgsrcsys/host/uat/AII")
-
-# INPUT_MISFD_DIR        = STG_DIR / "EIBMRBDP"                                      # //MISFD DD SAP.PBB.FCFD
-# INPUT_CIS_DEPOSIT_FILE = STG_DIR / "CIS" / "CRM_CISBEXT" / "deposit.sas7bdat"      # //CIS DD SAP.PBB.CRM.CISBEXT
-
-# CACHE_DIR = BASE_DIR / "input" / "cache" / "EIBMRBDP"
-# CACHE_DIR.mkdir(parents=True, exist_ok=True)
-# OUTPUT_DIR = BASE_DIR / "output" / "EIBMRBDP"
-# OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-# OUTPUT_FILE = OUTPUT_DIR / "EIBMRB06.txt"                 # //SASLIST DD SAP.PBB.EIBMRB06
+from EIBMRBDP_COMMON import dated_output_name, get_batch_date, new_temp_cache, sftp_put
 
 CHUNK_ROWS   = 500_000
 MISSING_CHAR = "."          # default MISSING option
@@ -61,16 +35,12 @@ LRECL        = 155          # //SASLIST DD LRECL=155 (records padded with blanks
 
 
 # ============================================================================
-# STEP 1: REPORT DATE
+# STEP 1: REPORT DATE  (SOURCE_SYSTEM_CD = 'DP')
 # ============================================================================
 def derive_report_context() -> dict:
     """Macro-variable equivalents of the REPTDATE step (NOWK: exact day 8/15/22, else 4)."""
+    reptdate = get_batch_date()
 
-    # reptdate = get_reptdate_values(year_format="%Y").reptdate
-
-    # DEBUG - UAT override
-    reptdate = date(2026, 9, 30)
-    
     return {
         "reptdate": reptdate,
         "nowk": {8: "1", 15: "2", 22: "3"}.get(reptdate.day, "4"),
@@ -88,17 +58,46 @@ REPTYEAR_I = int(CTX["reptyear"])
 REPTMON_I = int(CTX["reptmon"])
 print(f"  RDATE: {CTX['rdate']}  NOWK: {CTX['nowk']}")
 
+# ============================================================================
+# PATH CONFIGURATION
+# ============================================================================
+# Production Path
+REPORT_ID = "EIBMRB06"
+
+CIS_DIR     = Path("/dwh/rs_cis")
+INPUT_CIS_DEPOSIT_SA_FILE   = CIS_DIR / f"cisr1sa{REPTMON}{REPTWEEK}{REPTYEAR}.sas7bdat"   # CIS.DEPOSIT
+INPUT_CIS_DEPOSIT_FD_FILE   = CIS_DIR / f"cisr1fd{REPTMON}{REPTWEEK}{REPTYEAR}.sas7bdat"   # CIS.DEPOSIT
+
+# CIS_DIR                 = Path("/sas/cis/dwh/enrichment")
+# INPUT_CIS_DEPOSIT_FILE  = CIS_DIR / f"enrh_cis_cust_info.sas7bdat"      # CIS.DEPOSIT
+
+INPUT_MISFD_DIR         = Path("/dwh/dp_fcy")                           # //MISFD DD SAP.PBB.FCFD
 INPUT_MISFD_FILE = INPUT_MISFD_DIR / f"fcyfd{CTX['reptmon']}{CTX['nowk']}{CTX['reptyear2']}.sas7bdat"
+
+OUTPUT_DIR = Path("/host_pq/mis/output/deposit/EIBMRBDP")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_FILE = OUTPUT_DIR / dated_output_name(REPORT_ID, CTX["reptdate"])   # //SASLIST DD SAP.PBB.EIBMRB06
+
+_TMP_CACHE = new_temp_cache()          # temp Parquet area, removed at the end
+CACHE_DIR  = Path(_TMP_CACHE.name)
+
+# # Testing Path
+# BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
+# STG_DIR  = Path("/stgsrcsys/host/uat/AII")
+
+# INPUT_MISFD_DIR        = STG_DIR / "EIBMRBDP"                                      # //MISFD DD SAP.PBB.FCFD
+# INPUT_CIS_DEPOSIT_FILE = STG_DIR / "CIS" / "CRM_CISBEXT" / "deposit.sas7bdat"      # //CIS DD SAP.PBB.CRM.CISBEXT
 # INPUT_MISFD_FILE = INPUT_MISFD_DIR / f"fcyfd09426.sas7bdat"
 
+# CACHE_DIR = BASE_DIR / "input" / "cache" / "EIBMRBDP"
+# CACHE_DIR.mkdir(parents=True, exist_ok=True)
+# OUTPUT_DIR = BASE_DIR / "output" / "EIBMRBDP"
+# OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+# OUTPUT_FILE = OUTPUT_DIR / "EIBMRB06.txt"                 # //SASLIST DD SAP.PBB.EIBMRB06
 
 # ============================================================================
 # HELPERS
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return cache_path.exists() and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-
-
 def _sas_type_to_arrow(dtype) -> pa.DataType:
     if dtype == "object":
         return pa.string()
@@ -129,11 +128,11 @@ def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
 
 
 def _load_cached(sas_path: Path, tag: str) -> Path:
-    # Cache name = immediate parent folder + file stem, e.g. CISBEXT_DP_deposit.parquet,
-    # so datasets with the same file name in different subfolders never share a cache.
+    # CACHE_DIR is a temp folder (removed at the end of the run). A file read twice
+    # (e.g. PBB and PIBB from the same source) is converted only once per run.
     cache_path = CACHE_DIR / f"{sas_path.parent.name}_{sas_path.stem}.parquet"
-    if _cache_is_fresh(sas_path, cache_path):
-        print(f"  [{tag}] Cache fresh - skipping conversion.")
+    if cache_path.exists():
+        print(f"  [{tag}] Already converted in this run - reusing.")
     else:
         _sas_to_parquet(sas_path, cache_path, tag)
     return cache_path
@@ -262,4 +261,7 @@ with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
 
 print(f"\n  Output written : {OUTPUT_FILE}")
 print(f"  Total lines    : {len(report_lines):,}")
+
+_TMP_CACHE.cleanup()
+sftp_put(OUTPUT_FILE, REPORT_ID, OUTPUT_FILE.name)
 print("\nEIBMRB06 complete.")
