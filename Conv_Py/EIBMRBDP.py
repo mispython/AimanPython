@@ -23,6 +23,8 @@ Every input/output path is declared inside the respective program file.
 
 from pathlib import Path
 
+from EIBMRBDP_COMMON import dated_output_name, get_batch_date
+
 # Production Path
 BASE_DIR    = Path("/host_pq/mis")
 OUTPUT_DIR  = BASE_DIR / "output" / "deposit" / "EIBMRBDP"
@@ -34,16 +36,17 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # ============================================================================
-# STEP DELETE (IEFBR14): DD01-DD10 delete the output datasets
+# STEP DELETE (IEFBR14): DD01-DD10 delete the output datasets (this run's dated names)
 # ============================================================================
-OUTPUT_FILES = [
-    "EIBMRB01.txt", "EIBMRB02.txt", "EIBMRB03.txt", "EIBMRB04.txt", "EIBMRB05.txt",
-    "EIBMRB06.txt", "EIBMRB07.txt", "EIBMRB8A.txt", "EIBMRB8B.txt", "EIBMRB09.txt",
+REPTDATE_DP = get_batch_date()      # SOURCE_SYSTEM_CD = 'DP'
+OUTPUT_IDS = [
+    "EIBMRB01", "EIBMRB02", "EIBMRB03", "EIBMRB04", "EIBMRB05",
+    "EIBMRB06", "EIBMRB07", "EIBMRB8A", "EIBMRB8B", "EIBMRB09",
 ]
 
 print("Step DELETE: removing previous output files...")
-for name in OUTPUT_FILES:
-    (OUTPUT_DIR / name).unlink(missing_ok=True)
+for report_id in OUTPUT_IDS:
+    (OUTPUT_DIR / dated_output_name(report_id, REPTDATE_DP)).unlink(missing_ok=True)
 
 # ============================================================================
 # REPORT STEPS (run in JCL order; each import executes the program)
