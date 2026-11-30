@@ -62,26 +62,72 @@ in the SAS source (LNSETTLE / LNRPT1A / LNRPT1B / LNRPT1C) write to this
 same physical SASLIST listing destination, in sequence.
 """
 
+import atexit
 import gc
+import sys
+import tempfile
 from pathlib import Path
 from datetime import date, timedelta
 
 import duckdb
-import pyreadstat
+import paramiko
 import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pyreadstat
+import saspy
 
-from REPTDATE import get_reptdate_values
+# ============================================================================
+# CONTROL FILES  (all dates from ctl_dwh_batch_dttm, all SFTP info from ctl_dwh_sftp_info)
+# ============================================================================
+CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+CTL_SFTP_INFO  = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
+
+
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    if not CTL_BATCH_DTTM.exists():
+        raise FileNotFoundError(f"Batch date control file not found: {CTL_BATCH_DTTM}")
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def get_sftp_info(sftp_id: str, host_ip: str):
+    """Read exactly one SFTP row (matched on SFTP_ID + HOST_IP) from the control file."""
+    if not CTL_SFTP_INFO.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {CTL_SFTP_INFO}")
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    clean = lambda v: "".join(str(v).split()) if pd.notna(v) else ""
+    ids   = ctl["SFTP_ID"].map(clean)
+    hosts = ctl["HOST_IP"].map(clean).str.lower()
+    rows  = ctl[(ids == sftp_id) & (hosts == host_ip.lower())]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"Expected exactly one SFTP row for '{sftp_id}@{host_ip}'; found {len(rows)}"
+        )
+
+    row = rows.iloc[0]
+    pw, ip = clean(row["SFTP_PW"]), clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+    if not pw or not ip:
+        raise RuntimeError(f"SFTP row for '{sftp_id}@{host_ip}' has blank SFTP_PW / HOST_IP")
+    return sftp_id, pw, ip, host_key
+
 
 # ============================================================================
 # STEP 1: REPORT DATE  (no reptdate.parquet -- derive from REPTDATE.py)
 # ============================================================================
 print("Step 1: Deriving report date...")
 
-reptdate_values = get_reptdate_values(year_format="%Y")
-reptdate = reptdate_values.reptdate     # SAS: SET MNILN.REPTDATE (this run's REPTDATE)
+reptdate = get_batch_date(BATCH_SOURCE)   # SAS: SET MNILN.REPTDATE -> DP batch date
 
 # NOWK/SDD/STRDAY in the original SAS SELECT(DAY(REPTDATE)) block use an
 # EXACT-day match (8/15/22/else 23), which differs from REPTDATE.py's
@@ -126,7 +172,6 @@ RDATE = reptdate.strftime("%d/%m/%Y")   # PUT(REPTDATE, DDMMYY10.)
 print(f"  RDATE        : {RDATE}")
 print(f"  NOWK (week)  : {NOWK}   STRDAY: {STRDAY}   REPTDAY: {REPTDAY}")
 print(f"  PDATE..EDATE : {PDATE} .. {EDATE}")
-print(f"  Output file  : {OUTPUT_FILE.name}")
 
 # ============================================================================
 # PATH CONFIGURATION
@@ -145,11 +190,29 @@ INPUT_LNPAY_PBB_FILE  = INPUT_LNPAY_PBB_DIR  / f"lnpay{NOWK}.sas7bdat"    # PAY.
 INPUT_LNPAY_PIBB_FILE = INPUT_LNPAY_PIBB_DIR / f"ilnpay{NOWK}.sas7bdat"   # IPAY.ILNPAY&NOWK
 
 INPUT_ISBASE_DIR      = Path("/exdwh/host/sgm")
+INPUT_ISBASE_DIR.mkdir(parents=True, exist_ok=True)
 INPUT_ISBASE_FILE     = INPUT_ISBASE_DIR / "isbase.sas7bdat"                   # LNHIST.ISBASE
 
-OUTPUT_DIR  = BASE_DIR / "output" / "EIIMRPTS"
+OUTPUT_DIR  = Path("/host_pq/mis/output/report/EIIMRPTS")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_FILE = OUTPUT_DIR / f"EIIWSTAF_{REPTDAY}{REPTMTH}{REPTYEAR}.txt"
+OUTPUT_FILE = OUTPUT_DIR / f"EIIWSTAF.txt"
+print(f"  Output file  : {OUTPUT_FILE.name}")
+
+# --- ISBASE (LNHIST.ISBASE) written back as .sas7bdat via saspy ---
+ISBASE_LIBREF = "LNHIST"
+ISBASE_TABLE  = "isbase"
+
+# --- SFTP target (ask.py: hrdloansftp@MPNSVFIL001, cd WeeklyReport) ---
+SFTP_ID         = "hrdloansftp"
+SFTP_HOST       = "mpnsvfil001"
+SFTP_REMOTE_DIR = "WeeklyReport"
+SFTP_REMOTE_FILE = f"EIIWSTAF_{reptdate:%d%m%y}.txt"   # EIIWSTAF_%ODD.%OMM.%OYY..txt
+
+# --- Temporary Parquet cache (removed automatically when the program ends) ---
+TEMP_DIR = None   # None = system temp
+_CACHE_TMP = tempfile.TemporaryDirectory(dir=TEMP_DIR)
+atexit.register(_CACHE_TMP.cleanup)
+CACHE_DIR = Path(_CACHE_TMP.name)
 
 # # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
@@ -184,13 +247,6 @@ FF = "\f"
 # ============================================================================
 # HELPER: CACHE STAMP + STREAM .sas7bdat -> PARQUET  (EIBDLN1M.py pattern)
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
-
 def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
     print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
     writer = None
@@ -220,31 +276,53 @@ def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
     print(f"  [{tag}] Done - {total:,} rows cached.")
 
 
-FORCE_RECONVERT = False   # set True to rebuild the Parquet cache from .sas7bdat
-
-
 def _load_cached(sas_path: Path, tag: str) -> Path:
+    """Convert a .sas7bdat to a temporary Parquet file (deleted at program end)."""
     cache_path = CACHE_DIR / f"{sas_path.stem}.parquet"
-    if cache_path.exists() and not FORCE_RECONVERT:
-        print(f"  [{tag}] Existing Parquet found - skipping conversion.")
-    else:
-        _sas_to_parquet(sas_path, cache_path, tag)
+    _sas_to_parquet(sas_path, cache_path, tag)
     return cache_path
+
+
+def _write_isbase(df: pl.DataFrame) -> None:
+    """Write the ISBASE dataset as isbase.sas7bdat through saspy."""
+    sas = saspy.SASsession()
+    try:
+        sas.saslib(ISBASE_LIBREF, path=str(INPUT_ISBASE_DIR))
+        sas.df2sd(df.to_pandas(), table=ISBASE_TABLE, libref=ISBASE_LIBREF)
+    finally:
+        sas.endsas()
+
+
+def _create_isbase() -> None:
+    """
+    EIBMSISD step, run at the start of every EIIWSTAF run:
+        DATA SGM.STBASE SGM.SVBASE SGM.ISBASE;
+            ACCTNO=9999999999;
+            NOTENO=99999;
+    ISBASE is always recreated (replaced) with the single seed observation,
+    no availability check. The append later in the program adds to this
+    freshly created dataset.
+    """
+    INPUT_ISBASE_DIR.mkdir(parents=True, exist_ok=True)
+    seed = pl.DataFrame({"ACCTNO": [9999999999.0], "NOTENO": [99999.0]})
+    _write_isbase(seed)
+    print(f"  [ISBASE] Recreated {INPUT_ISBASE_FILE} (EIBMSISD step)")
 
 
 # ============================================================================
 # STEP 2: CACHE INPUT SAS FILES TO PARQUET
 # ============================================================================
-print("\nStep 2: Caching input SAS datasets to Parquet...")
-# LNNOTE_PBB_CACHE  = _load_cached(INPUT_LNNOTE_PBB_FILE, "LNNOTE_PBB")
-# LNCOMM_PBB_CACHE  = _load_cached(INPUT_LNCOMM_PBB_FILE, "LNCOMM_PBB")
-# LNNOTE_PIBB_CACHE = _load_cached(INPUT_LNNOTE_PIBB_FILE, "LNNOTE_PIBB")
-# LNCOMM_PIBB_CACHE = _load_cached(INPUT_LNCOMM_PIBB_FILE, "LNCOMM_PIBB")
+print("\nStep 2: Caching input SAS datasets to Parquet (temporary)...")
+_create_isbase()          # EIBMSISD step: recreate isbase.sas7bdat first
 LNNOTE_CACHE      = _load_cached(INPUT_LNNOTE_FILE, "LNNOTE")
 LNCOMM_CACHE      = _load_cached(INPUT_LNCOMM_FILE, "LNCOMM")
 LNPAY_PBB_CACHE   = _load_cached(INPUT_LNPAY_PBB_FILE, "LNPAY_PBB")
 LNPAY_PIBB_CACHE  = _load_cached(INPUT_LNPAY_PIBB_FILE, "LNPAY_PIBB")
 ISBASE_CACHE      = _load_cached(INPUT_ISBASE_FILE, "ISBASE")
+# LNNOTE_PBB_CACHE  = _load_cached(INPUT_LNNOTE_PBB_FILE, "LNNOTE_PBB")
+# LNCOMM_PBB_CACHE  = _load_cached(INPUT_LNCOMM_PBB_FILE, "LNCOMM_PBB")
+# LNNOTE_PIBB_CACHE = _load_cached(INPUT_LNNOTE_PIBB_FILE, "LNNOTE_PIBB")
+# LNCOMM_PIBB_CACHE = _load_cached(INPUT_LNCOMM_PIBB_FILE, "LNCOMM_PIBB")
 
 # ============================================================================
 # GENERIC HELPER: SAS `MERGE a(IN=x) b(IN=y); BY <keys>;` EMULATION
@@ -329,7 +407,13 @@ def _sas_merge_retain(left_rows, right_rows, key_fields):
 # STEP 3/4: BUILD LNNOTE (PBB) AND ILNNOTE (PIBB)
 # DATA LNNOTE; MERGE LNNOTE(IN=A) LNCOMM; BY ACCTNO COMMNO; IF A; ...
 # ============================================================================
-def _build_lnnote(tag: str, note_cache: Path, comm_cache: Path, costctr_sql: str) -> list:
+def _build_lnnote(tag: str, note_cache: Path, comm_cache: Path,
+                  is_pibb: bool, costctr_sql: str) -> list:
+    # PBB : ENTITY_CD != 'PIBB' (missing ENTITY_CD counts as != 'PIBB', as in SAS)
+    # PIBB: ENTITY_CD  = 'PIBB'
+    op = "=" if is_pibb else "<>"
+    note_entity = f"TRIM(COALESCE(CAST(n.ENTITY_CD AS VARCHAR), '')) {op} 'PIBB'"
+    comm_entity = f"TRIM(COALESCE(CAST(c.ENTITY_CD AS VARCHAR), '')) {op} 'PIBB'"
     con = duckdb.connect(database=":memory:")
     out_rows = con.execute(f"""
         SELECT
@@ -345,8 +429,10 @@ def _build_lnnote(tag: str, note_cache: Path, comm_cache: Path, costctr_sql: str
         FROM read_parquet('{note_cache.as_posix()}') n
         LEFT JOIN read_parquet('{comm_cache.as_posix()}') c
                ON n.ACCTNO = c.ACCTNO AND n.COMMNO = c.COMMNO
+              AND {comm_entity}
         WHERE (n.LOANTYPE IS NULL OR n.LOANTYPE <= 61
                OR n.LOANTYPE IN (100,102,103,104,105))
+          AND {note_entity}
           AND {costctr_sql}
     """).pl().to_dicts()
     con.close()
@@ -354,22 +440,32 @@ def _build_lnnote(tag: str, note_cache: Path, comm_cache: Path, costctr_sql: str
     return out_rows
 
 
-# print("\nStep 3: Building LNNOTE (PBB, COSTCTR=8044)...")
-# lnnote_pbb_rows = _build_lnnote("PBB", LNNOTE_PBB_CACHE, LNCOMM_PBB_CACHE, "n.COSTCTR = 8044")
-
 print("\nStep 3: Building LNNOTE (PBB, ENTITY_CD != 'PIBB', COSTCTR=8044)...")
 lnnote_pbb_rows = _build_lnnote("PBB", LNNOTE_CACHE, LNCOMM_CACHE,
-                                 entity_sql="ENTITY_CD <> 'PIBB'",
-                                 costctr_sql="COSTCTR = 8044")
+                                is_pibb=False,
+                                costctr_sql="n.COSTCTR = 8044")
+
+print("\nStep 4: Building ILNNOTE (PIBB, ENTITY_CD = 'PIBB', 3000<=COSTCTR<=3999)...")
+lnnote_pibb_rows = _build_lnnote("PIBB", LNNOTE_CACHE, LNCOMM_CACHE,
+                                 is_pibb=True,
+                                 costctr_sql="n.COSTCTR BETWEEN 3000 AND 3999")
+
+# print("\nStep 3: Building LNNOTE (PBB, COSTCTR=8044)...")
+# lnnote_pbb_rows = _build_lnnote("PBB", LNNOTE_PBB_CACHE, LNCOMM_PBB_CACHE, "n.COSTCTR = 8044")
 
 # print("\nStep 4: Building ILNNOTE (PIBB, 3000<=COSTCTR<=3999)...")
 # lnnote_pibb_rows = _build_lnnote("PIBB", LNNOTE_PIBB_CACHE, LNCOMM_PIBB_CACHE,
 #                                  "n.COSTCTR BETWEEN 3000 AND 3999")
 
-print("\nStep 4: Building ILNNOTE (PIBB, ENTITY_CD = 'PIBB', 3000<=COSTCTR<=3999)...")
-lnnote_pibb_rows = _build_lnnote("PIBB", LNNOTE_CACHE, LNCOMM_CACHE,
-                                  entity_sql="ENTITY_CD = 'PIBB'",
-                                  costctr_sql="COSTCTR BETWEEN 3000 AND 3999")
+# print("\nStep 3: Building LNNOTE (PBB, ENTITY_CD != 'PIBB', COSTCTR=8044)...")
+# lnnote_pbb_rows = _build_lnnote("PBB", LNNOTE_CACHE, LNCOMM_CACHE,
+#                                  entity_sql="ENTITY_CD <> 'PIBB'",
+#                                  costctr_sql="COSTCTR = 8044")
+
+# print("\nStep 4: Building ILNNOTE (PIBB, ENTITY_CD = 'PIBB', 3000<=COSTCTR<=3999)...")
+# lnnote_pibb_rows = _build_lnnote("PIBB", LNNOTE_CACHE, LNCOMM_CACHE,
+#                                   entity_sql="ENTITY_CD = 'PIBB'",
+#                                   costctr_sql="COSTCTR BETWEEN 3000 AND 3999")
 
 # ============================================================================
 # STEP 5: DATA LOAN &INTGRVAR;  SET LNNOTE ILNNOTE;  ...
@@ -731,25 +827,21 @@ print(f"  LNRELES rows: {len(lnreles_rows):,}")
 lnrels1_rows = [{"ACCTNO": r["ACCTNO"], "NOTENO": r["NOTENO"]} for r in lnreles_rows]
 
 
-def _append_isbase(cache_path: Path, existing_pl: pl.DataFrame, new_rows: list) -> None:
-    """Models PROC APPEND DATA=LNRELS1 BASE=LNHIST.ISBASE by appending the
-    newly-released ACCTNO/NOTENO keys onto the cached ISBASE Parquet, so
-    future runs' HIST dedup will exclude accounts already reported as
-    released. The underlying isbase.sas7bdat source is not itself
-    rewritten by this Python program."""
+def _append_isbase(existing_pl: pl.DataFrame, new_rows: list) -> None:
+    """PROC APPEND DATA=LNRELS1 BASE=LNHIST.ISBASE -> rewrite isbase.sas7bdat via saspy."""
     if not new_rows:
         print("  PROC APPEND equivalent: no new LNRELS1 rows to append.")
         return
-    existing = existing_pl.select(["ACCTNO", "NOTENO"]) if existing_pl.height else pl.DataFrame(
-        {"ACCTNO": [], "NOTENO": []}
-    )
-    combined = pl.concat([existing, pl.DataFrame(new_rows)])
-    combined.write_parquet(cache_path)
+    keys = {"ACCTNO": pl.Float64, "NOTENO": pl.Float64}
+    new_df = pl.DataFrame(new_rows).cast(keys)
+    base_df = existing_pl.with_columns([pl.col(c).cast(t) for c, t in keys.items()])
+    combined = pl.concat([base_df, new_df], how="diagonal")
+    _write_isbase(combined)
     print(f"  PROC APPEND equivalent: appended {len(new_rows):,} rows to "
-          f"{cache_path.name} (total rows now {combined.height:,}).")
+          f"{INPUT_ISBASE_FILE.name} (total rows now {combined.height:,}).")
 
 
-_append_isbase(ISBASE_CACHE, isbase_pl, lnrels1_rows)
+_append_isbase(isbase_pl, lnrels1_rows)
 
 # PROC SORT DATA=LNRELES OUT=LNRELES; BY ACCTNO; RUN;
 # PROC SORT DATA=LNSETTLE OUT=LNSETTLE; BY ACCTNO; RUN;
@@ -1020,7 +1112,6 @@ for rep in newloan_reports:
         report_lines.append(FF)
         report_lines.extend(rep)
 
-# Write to the driver-expected fixed-name file
 with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
     for ln in report_lines:
         fh.write(ln + "\n")
@@ -1028,5 +1119,33 @@ with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
 print(f"\n  Output written to :")
 print(f"    {OUTPUT_FILE}")
 print(f"  Total lines    : {len(report_lines):,}")
+
+
+# ============================================================================
+# STEP 14: SFTP OUTPUT  (cd WeeklyReport; put EIIWSTAF -> EIIWSTAF_DDMMYY.txt)
+# ============================================================================
+def sftp_upload(local_path: Path, remote_name: str) -> None:
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(SFTP_ID, SFTP_HOST)
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    print(f"  Connecting to {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    sftp = ssh.open_sftp()
+    try:
+        try:
+            sftp.chdir(SFTP_REMOTE_DIR)
+        except IOError:
+            sys.exit(f"Aborting: remote folder '{SFTP_REMOTE_DIR}' not found")
+        print(f"  SFTP upload: {local_path.name} -> {SFTP_REMOTE_DIR}/{remote_name}")
+        sftp.put(str(local_path), remote_name)
+    finally:
+        sftp.close()
+        ssh.close()
+    print("  SFTP upload complete.")
+
+# # Hold on for SFTP steps
+# print("\nStep 14: Uploading report via SFTP...")
+# sftp_upload(OUTPUT_FILE, SFTP_REMOTE_FILE)
 
 print("\nEIIWSTAF complete.")
