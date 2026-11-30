@@ -87,3 +87,4 @@ sftpimscc		mpnsvfil001	Menara File Server IMS	mpnsvfil001_ppk.ppk
 sftpcrms		svcrmsspd001	CRMS SPD Server	sftpcrms_id_rsa
 sftpcitr	pasaii77830	mpnsvfil001	Menara File Server (BRD)	
 edwlonpac		192.168.98.199	ELDS Server (BGNVMELD001)	edwlonpac.ppk
+hrdloansftp	pasaii77830	mpnsvfil001	Menara File Server (HRD)	
