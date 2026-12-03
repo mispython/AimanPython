@@ -1,107 +1,57 @@
-def derive_report_context() -> dict:
-    """Macro-variable equivalents of the REPTDATE step (NOWK: exact day 8/15/22, else 4)."""
-    reptdate = get_batch_date()
-
-    return {
-        "reptdate": reptdate,
-        "nowk": {8: "1", 15: "2", 22: "3"}.get(reptdate.day, "4"),
-        "reptyear": reptdate.strftime("%Y"),
-        "reptyear2": reptdate.strftime("%y"),
-        "reptmon": reptdate.strftime("%m"),
-        "rdate": reptdate.strftime("%d/%m/%y"),
-        "reptmth": calendar.month_name[reptdate.month].upper(),
-    }
-
-
-
-
-print("Step 1: Deriving report date...")
-CTX = derive_report_context()
-REPTYEAR_I = int(CTX["reptyear"])
-REPTMON_I = int(CTX["reptmon"])
-REPTMON = CTX["reptmon"]
-REPTWEEK = CTX["nowk"]
-REPTYEAR2 = CTX["reptyear2"]
-print(f"  RDATE: {CTX['rdate']}  NOWK: {CTX['nowk']}")
+# (input tag, exclude ENTITY_CD = 'PIBB' while converting)
+CONVERSIONS = [
+    ("LOAN",     True),
+    ("MAIN_FD",  False),   # carries ENTITY_CD + ACCTNO; used only to filter FD
+    ("FD",       False),   # no ENTITY_CD column; filtered through MAIN_FD by ACCTNO
+    ("SAVING",   True),
+    ("CURRENT",  True),
+    ("CISDP_SA", False),   # CISBEXT part 1 (savings/current) -- combined with CISDP_FD
+    ("CISDP_FD", False),   # CISBEXT part 2 (fixed deposit)   -- combined with CISDP_SA
+    ("LNCOMM",   True),
+    ("K1TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
+    ("K3TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
+]
 
 
 
 
-INPUT_CIS_DEPOSIT_SA_FILE   = CIS_DIR / f"cisr1sa{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (SA part)
-INPUT_CIS_DEPOSIT_FD_FILE   = CIS_DIR / f"cisr1fd{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (FD part)
+# ============================================================
+# CISDP: COMBINE cisr1sa + cisr1fd INTO ONE CISBEXT DATASET
+# ============================================================
+def build_cisdp_parquet(cisdp_sa_parquet: Path, cisdp_fd_parquet: Path,
+                        out_parquet: Path) -> None:
+    """SAP.PBB.CRM.CISBEXT (CISDP) is supplied as two files: cisr1sa and cisr1fd.
+    Stack them (UNION ALL) into one Parquet holding ACCTNO and CUSTNO, the only
+    columns DALWPBBD reads from CISDP."""
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
+                       CAST(CUSTNO AS VARCHAR) AS CUSTNO
+                FROM read_parquet('{cisdp_sa_parquet.as_posix()}')
+                UNION ALL
+                SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
+                       CAST(CUSTNO AS VARCHAR) AS CUSTNO
+                FROM read_parquet('{cisdp_fd_parquet.as_posix()}')
+            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
 
 
 
 
-def _read_cis_deposit(*cache_paths: Path) -> pl.DataFrame:
-    """CIS.DEPOSIT = cisr1sa + cisr1fd stacked (SA first, FD last); KEEP ACCTNO CUSTNAME.
-    SAS MERGE (last wins) -> keep last row per ACCTNO, so an FD row overrides an SA row."""
-    frames = [
-        _read_pq(path, "CAST(ACCTNO AS BIGINT) AS ACCTNO, CUSTNAME", "TRUE")
-        for path in cache_paths
-    ]
-    return pl.concat(frames, how="vertical_relaxed").unique(
-        subset="ACCTNO", keep="last", maintain_order=True
-    )
+            fd_pbb = tmp_dir / "fd_pbb.parquet"
+            build_pbb_fd_parquet(parquet["MAIN_FD"], parquet["FD"], fd_pbb)
 
+            # CISDP (SAP.PBB.CRM.CISBEXT) = cisr1sa + cisr1fd combined
+            cisdp_all = tmp_dir / "cisdp.parquet"
+            build_cisdp_parquet(parquet["CISDP_SA"], parquet["CISDP_FD"], cisdp_all)
 
-
-
-CIS_SA_CACHE = _load_cached(INPUT_CIS_DEPOSIT_SA_FILE, "CIS.DEPOSIT (SA)")
-CIS_FD_CACHE = _load_cached(INPUT_CIS_DEPOSIT_FD_FILE, "CIS.DEPOSIT (FD)")
-
-
-
-
-# DATA CISFD: KEEP ACCTNO CUSTNAME. CIS.DEPOSIT = cisr1sa + cisr1fd; SAS MERGE (last wins) -> keep last row per ACCTNO.
-cisfd = _read_cis_deposit(CIS_SA_CACHE, CIS_FD_CACHE)
-
-
-
-
-====================================
-
-print("Step 1: Deriving report date...")
-CTX = derive_report_context()
-REPTYEAR_I = int(CTX["reptyear"])
-REPTMON_I = int(CTX["reptmon"])
-REPTMON = CTX["reptmon"]
-REPTWEEK = CTX["nowk"]
-REPTYEAR2 = CTX["reptyear2"]
-print(f"  RDATE: {CTX['rdate']}  NOWK: {CTX['nowk']}")
-
-
-
-
-INPUT_CIS_DEPOSIT_SA_FILE   = CIS_DIR / f"cisr1sa{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (SA part)
-INPUT_CIS_DEPOSIT_FD_FILE   = CIS_DIR / f"cisr1fd{REPTMON}{REPTWEEK}{REPTYEAR2}.sas7bdat"   # CIS.DEPOSIT (FD part)
-
-
-
-
-def _read_cis_deposit(*cache_paths: Path) -> pl.DataFrame:
-    """CIS.DEPOSIT = cisr1sa + cisr1fd stacked (SA first, FD last); KEEP ACCTNO CUSTNAME.
-    SAS MERGE (last wins) -> keep last row per ACCTNO, so an FD row overrides an SA row."""
-    frames = [
-        _read_pq(path, "CAST(ACCTNO AS BIGINT) AS ACCTNO, CUSTNAME", "TRUE")
-        for path in cache_paths
-    ]
-    return pl.concat(frames, how="vertical_relaxed").unique(
-        subset="ACCTNO", keep="last", maintain_order=True
-    )
-
-
-
-
-CIS_SA_CACHE = _load_cached(INPUT_CIS_DEPOSIT_SA_FILE, "CIS.DEPOSIT (SA)")
-CIS_FD_CACHE = _load_cached(INPUT_CIS_DEPOSIT_FD_FILE, "CIS.DEPOSIT (FD)")
-
-
-
-
-# DATA CISFD: KEEP ACCTNO CUSTNAME. CIS.DEPOSIT = cisr1sa + cisr1fd; SAS MERGE (last wins) -> keep last row per ACCTNO.
-cisfd = _read_cis_deposit(CIS_SA_CACHE, CIS_FD_CACHE)
-
-
-
-
+            # %INC PGM(DALWPBBD);
+            bnm_savg, bnm_curn, _bnm_dept = DALWPBBD.build_savg_curn_dept(
+                saving_cache=parquet["SAVING"],
+                current_cache=parquet["CURRENT"],
+                cisdp_cache=cisdp_all,
+            )
