@@ -1,30 +1,15 @@
-//FTPIBT1C JOB (0216,0000,90,OPER),'FTP WAREHOURE',                     
-//         CLASS=A,REGION=64M,NOTIFY=&SYSUID,                           
-//         MSGCLASS=X                                                   
-/*JOBPARM S=S1M2                                                        
-//*                                                                     
-//*%OPC SCAN                                                            
-//******************************************************************    
-//* FTP REPORT FILES (TEXT FORMAT) INTO SAS DATA WAREHOUSE              
-//* (TEXTFILE\FIN DIRECTORY).                                           
-//******************************************************************    
-//*RUNSFTP  EXEC COZBATCH                                               
-//*CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(CSASSFTP)                
-//*           DD *                                                      
-//*lzopts servercp=$servercp,notrim,overflow=trunc,mode=text            
-//*lzopts linerule=$lr                                                  
-//*cd TEXTFILE                                                          
-//*cd FIN                                                               
-//*PUT //SAP.PIBB.EIWIBT1C.TEXT            EIWIBT1C%ODD.%OMM..TXT       
-//*EOB                                                                  
-//******************************************************************    
-//* FTP HOST DATASETS TO DATA REPORT REPOSITORY SYSTEM (DRR)            
-//******************************************************************    
-//RUNSFTP  EXEC COZBATCH                                                
-//CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(DRR#SFTP)                 
-//           DD *                                                       
-lzopts servercp=$servercp,notrim,overflow=trunc,mode=text               
-lzopts linerule=$lr                                                     
-cd "FD-BNM REPORTING/PIBB/BNM RPTG"                                     
-PUT //SAP.PIBB.EIWIBT1C.TEXT            EIWIBT1C%ODD.%OMM..TXT          
-EOB                                                                      
+import pandas as pd
+
+file_path = "your_file.parquet"
+
+# 1. Read the Parquet file
+df = pd.read_parquet(file_path)
+
+# 2. Keep only rows where REPTDATE is NOT 2026-11-30
+target_date = pd.to_datetime("2026-11-30").date()
+df = df[pd.to_datetime(df["REPTDATE"]).dt.date != target_date]
+
+# 3. Overwrite the original Parquet file
+df.to_parquet(file_path, index=False)
+
+print("Rows for 2026-11-30 have been deleted.")
