@@ -86,7 +86,7 @@ def get_sftp_info(host_desc: str):
 # ============================================================================
 # Input directories - Production
 BASE_DIR          = Path("/dwh")
-INPUT_LOAN_DIR    = BASE_DIR / "ilnd_ln"         # Kena konfemkan dengan adli
+INPUT_LOAN_DIR    = BASE_DIR / "ilnd_ln"
 INPUT_CIS_DIR     = BASE_DIR / "rs_cis"          # CISLN / CISDP are the shared PBB datasets
 INPUT_BRANCH_FILE = Path("/sasdata/rawdata/lookup") / "LKP_BRANCH"
 
