@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 Program : EIMISR01.py
 Purpose : Monthly report on savings deposits' outstanding balance
@@ -5,123 +6,109 @@ Purpose : Monthly report on savings deposits' outstanding balance
           for PBB (conventional) & PIBB (Islamic) combined.
 
 Notes on conversion:
-  - DYPOSXBR&REPTMON (.sas7bdat) is resolved via
-    input_date.get_latest_file(INPUT_DIR, prefix="DYPOSXBR"), which picks
-    the latest file whose embedded date matches the recognised filename
-    patterns, rather than being built directly from REPTMON.
-  - DYPOSXBR is cached to Parquet once and read from the cache via DuckDB
-    thereafter.
+  - Report date comes from ctl_dwh_batch_dttm.sas7bdat, SOURCE_SYSTEM_CD = DP.
+    There is no dependency on REPTDATE / input_date / output_date.
+  - DYPOSXBR&REPTMON (.sas7bdat) is resolved as DYPOSXBR{REPTMON}.sas7bdat
+    under INPUT_DIR. It is converted to a temporary Parquet file, read via
+    DuckDB, and the temporary file is deleted afterwards (no cache is kept).
   - LIBNAME MIS "SAP.PBB.MIS.D&REPTYEAR" is not applicable: there is no
-    separate MIS_DIR input in this environment; DYPOSXBR is read directly
-    from the input/cache directories below.
+    separate MIS_DIR input in this environment.
   - //ISR01 DD ... DCB=(...,RECFM=FB,...) -> RECFM=FB (not FBA), meaning
     the original output carries NO ASA carriage-control characters.
-    This report is therefore written as plain semicolon-delimited,
-    fixed-column text, with no leading carriage-control byte.
-  - The JCL steps (ICEGENER SFTP staging, RUNSFTP to DRR) are batch/file-
-    transfer infrastructure, not data-processing logic, and are kept as
-    comments only; the SFTP target filename uses an undefined macro
-    variable (&ACC) that never gets a value anywhere in the visible
-    source, so it cannot be faithfully reproduced.
+    The report is plain semicolon-delimited, fixed-column text.
+  - The output file is SFTP'd to the Data Report Repository (DRR), folder
+    "WMTB-SA&S/DEP - SAS/RM RPT/SA/OS BALANCE", as in the //RUNSFTP step.
+  - The SFTP target filename SA_BAL&ACC@&REPTMON&REPTYR..TXT uses the macro
+    variable &ACC, which is never assigned in the source. SAS leaves an
+    unresolved reference as literal text, so it is kept literally (ACC_TOKEN).
 """
 
 from __future__ import annotations
 
 import gc
+import tempfile
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
-from input_date import get_latest_file
+# ============================================================
+# REPORT DATE  (from batch control file, SOURCE_SYSTEM_CD = DP)
+# ============================================================
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(
+            f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}"
+        )
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+RDATE: date = get_batch_date(BATCH_SOURCE)      # actual report date (used for filtering)
+REPTYEAR    = RDATE.strftime("%Y")              # YEAR4.  e.g. "2026"
+REPTYR      = RDATE.strftime("%y")              # YEAR2.  e.g. "26"
+REPTMON     = RDATE.strftime("%m")              # Z2.     zero-padded month
+REPTDAY     = RDATE.strftime("%d")              # Z2.     zero-padded day
+REPTDT      = RDATE.strftime("%d/%m/%Y")        # DDMMYY10. equivalent, e.g. "23/08/2026"
 
 # ============================================================
 # PATH CONFIGURATION
 # ============================================================
 # Production Path
-BASE_DIR    = Path("/to be confirmed with SKP")
-INPUT_DIR   = BASE_DIR / "to be confirmed with SKP"     Kena tanya SKP
+BASE_DIR    = Path("/exdwh/host/mis")
+INPUT_DIR   = BASE_DIR / f"D{REPTYEAR}"     # Kena tanya SKP
 BRHFILE     = Path("/sasdata/rawdata/lookup") / "LKP_BRANCH"
+
+# Control files (batch date per source system, SFTP credentials)
+CTL_DIR        = Path("/sasdata/dwh/control")
+CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
+CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
+BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
 
 OUTPUT_DIR  = Path("/host_pq/mis/output/report/EIMISR01")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# Temporary Parquet conversion area (None = system temp)
+TEMP_DIR = None
+
+# SFTP target (//RUNSFTP -> Data Report Repository)
+SFTP_HOST_DESC  = "Data Report Repository (DRR)"
+SFTP_REMOTE_DIR = "WMTB-SA&S/DEP - SAS/RM RPT/SA/OS BALANCE"
+SFTP_PORT       = 22
+
 # # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
 # INPUT_DIR = BASE_DIR / "input" / "prod" / "deposit"
-# CACHE_DIR = BASE_DIR / "input" / "cache" / "EIMISR01"
 # OUTPUT_DIR = BASE_DIR / "output" / "EIMISR01"
-
 # OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-# CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # # BRHFILE: static-name flat file (no date component) -> direct path reference
 # BRHFILE = Path("/sasdata/rawdata/lookup") / "LKP_BRANCH"
 
 # //ISR01 DD DSN=SAP.PBB.EIMISR01.TEXT ... DCB=(LRECL=1000,RECFM=FB,...)
-ISR01_OUTPUT = OUTPUT_DIR / "SA_BAL&ACC.TXT"
 LRECL = 1000
 
 # Chunked .sas7bdat -> Parquet streaming
 CHUNK_ROWS = 500_000
 
 # ============================================================
-# REPORT DATE DERIVATION (REPTDATE.py)
+# INPUT / OUTPUT FILE NAMES
+# DYPOSXBR&REPTMON.sas7bdat -> month taken from the report date
+# SA_BAL&ACC@&REPTMON&REPTYR..TXT -> &ACC is never assigned in the SAS source,
+# so SAS keeps it as literal text; it is kept literally here as well.
 # ============================================================
-_reptdate_values = get_reptdate_values(year_format="%Y")
+DYPOSXBR_SAS = INPUT_DIR / f"dyposxbr{REPTMON}.sas7bdat"
 
-REPTYEAR    = _reptdate_values.reptyear                         # YEAR4.  e.g. "2026"
-REPTYR      = _reptdate_values.reptdate.strftime("%y")          # YEAR2.  e.g. "26"
-REPTMON     = _reptdate_values.reptmon                          # Z2.     zero-padded month
-REPTDAY     = _reptdate_values.reptday                          # Z2.     zero-padded day
-RDATE: date = _reptdate_values.reptdate                         # actual report date (used for filtering)
-REPTDT      = _reptdate_values.reptdate.strftime("%d/%m/%Y")    # DDMMYY10. equivalent, e.g. "09/07/2026"
-
-# ============================================================
-# STEP: RESOLVE DYPOSXBR INPUT FILE  (input_date.get_latest_file)
-# DYPOSXBR&REPTMON.sas7bdat -> latest file matching prefix
-# ============================================================
-DYPOSXBR_SAS = get_latest_file(INPUT_DIR, prefix="DYPOSXBR")    # e.g. DYPOSXBR06.sas7bdat
-DYPOSXBR_CACHE = CACHE_DIR / f"{DYPOSXBR_SAS.stem}.parquet"
-
-
-# ============================================================
-# STEP: DERIVE RDATE FROM THE ACTUAL DYPOSXBR CACHE
-# The monthly REPTDATE stamped in this table (e.g. 2026-06-01 for
-# DYPOSXBR06) does not follow the daily "yesterday" convention in
-# REPTDATE.py — it reflects whatever date MNITB.REPTDATE held when
-# production populated this snapshot. Rather than assume a formula,
-# pull the actual date present in the resolved file.
-# ============================================================
-def get_actual_reptdate(dyposxbr_cache: Path) -> date:
-    con = duckdb.connect(database=":memory:")
-    try:
-        result = con.execute(f"""
-            SELECT CAST(MAX(REPTDATE) AS DOUBLE) AS max_reptdate
-            FROM read_parquet('{dyposxbr_cache.as_posix()}')
-        """).fetchone()
-    finally:
-        con.close()
-
-    sas_epoch = date(1960, 1, 1)
-    return sas_epoch + timedelta(days=int(result[0]))
-
-
-# ============================================================
-# HELPER: CACHE STAMP  (skip re-conversion if .sas7bdat hasn't changed)
-# ============================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
+ACC_TOKEN    = "&ACC"
+ISR01_OUTPUT = OUTPUT_DIR / f"SA_BAL{ACC_TOKEN}@{REPTMON}{REPTYR}.TXT"
 
 # ============================================================
 # HELPER: STREAM .sas7bdat -> PARQUET  (memory-efficient chunked conversion)
@@ -164,13 +151,6 @@ def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
     if writer:
         writer.close()
     print(f"  [{tag}] Done — {total:,} rows cached.")
-
-
-def ensure_dyposxbr_cache() -> None:
-    if not _cache_is_fresh(DYPOSXBR_SAS, DYPOSXBR_CACHE):
-        sas_to_parquet(DYPOSXBR_SAS, DYPOSXBR_CACHE, "DYPOSXBR")
-    else:
-        print(f"  [DYPOSXBR] Cache fresh — skipping conversion.")
 
 
 # ============================================================
@@ -246,21 +226,30 @@ def _to_sas_date_value(d: date) -> int:
     return (d - _SAS_EPOCH).days
 
 
-def read_sabal(dyposxbr_cache: Path, reptdate_value: date) -> pl.DataFrame:
+def read_sabal(reptdate_value: date) -> pl.DataFrame:
+    """
+    Convert DYPOSXBR to a temporary Parquet file, read it via DuckDB
+    (WHERE REPTDATE = &RDATE, ORDER BY BRANCH), then delete the temp file.
+    """
     sas_date_num = _to_sas_date_value(reptdate_value)
-    con = duckdb.connect(database=":memory:")
-    try:
-        query = f"""
-            SELECT
-                CAST(BRANCH AS BIGINT) AS BRANCH,
-                TOTSAVG, TOTSAVGI, SACNT, ISACNT
-            FROM read_parquet('{dyposxbr_cache.as_posix()}')
-            WHERE CAST(REPTDATE AS DOUBLE) = {sas_date_num}
-            ORDER BY BRANCH
-        """
-        return con.execute(query).pl()
-    finally:
-        con.close()
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+        tmp_parquet = Path(tmp) / f"{DYPOSXBR_SAS.stem}.parquet"
+        sas_to_parquet(DYPOSXBR_SAS, tmp_parquet, "DYPOSXBR")
+
+        con = duckdb.connect(database=":memory:")
+        try:
+            query = f"""
+                SELECT
+                    CAST(BRANCH AS BIGINT) AS BRANCH,
+                    TOTSAVG, TOTSAVGI, SACNT, ISACNT
+                FROM read_parquet('{tmp_parquet.as_posix()}')
+                WHERE CAST(REPTDATE AS DOUBLE) = {sas_date_num}
+                ORDER BY BRANCH
+            """
+            return con.execute(query).pl()
+        finally:
+            con.close()
+    # temp folder and Parquet file are removed here
 
 
 # ============================================================
@@ -522,36 +511,77 @@ def write_report(
 
 
 # ============================================================
-# NOTE - FTP / JCL infrastructure steps (out of scope for conversion)
+# NOTE - FTP / JCL infrastructure steps
 # ============================================================
-# //STEP01 EXEC PGM=ICEGENER  (stage SFTP command file to DRR)
+# //STEP01 EXEC PGM=ICEGENER  (stage "cd" command file for DRR)
+#   -> replaced by sftp_put(): chdir(SFTP_REMOTE_DIR) then put().
 # //RUNSFTP EXEC COZBATCH     (SFTP host file to Data Report Repository)
+#   -> sftp_put(), file sent as SA_BAL&ACC@<MM><YY>.TXT (text, LRECL=1000 kept).
 # DATA _NULL_;
 #    FILE SFTP01;
 #    PUT @1 "put //SAP.PBB.EIMISR01.TEXT  SA_BAL&ACC@&REPTMON&REPTYR..TXT";
 # RUN;
-# NOTE: &ACC is referenced but never assigned anywhere in the visible SAS
-# source (no CALL SYMPUT / %LET for ACC), so the exact SFTP target filename
-# cannot be reproduced faithfully. This step is pure file-transfer batch
-# control, not report data logic, and is left commented as a placeholder.
+#   -> builds the command file used only by the commented-out block below.
+#
+# //*--------------------------------------------------------------------
+# //* FTP TO SAS DATAWAREHOUSE  (commented out in the original JCL)
+# //*--------------------------------------------------------------------
+# //*RUNSFTP  EXEC COZBATCH
+# //*CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(CSASSFTP)
+# //*           DD *
+# //*lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
+# //*lzopts linerule=$lr
+# //*cd "TextFile/RetailBank/Monthly/MTH-END/RM MTG/SA"
+# //*           DD DISP=SHR,DSN=&&FTPCMD
+# //*           DD *
+# //*EOB
+
+# ============================================================
+# SFTP TO DATA REPORT REPOSITORY (DRR)
+# //RUNSFTP EXEC COZBATCH ... cd "<remote dir>" ; PUT <file> <remote name>
+# ============================================================
+def read_sftp_credentials(host_desc: str) -> dict:
+    """Look up SFTP_ID / SFTP_PW / HOST_IP for HOST_DESC in the control file."""
+    info = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ("SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"):
+        info[col] = info[col].fillna("").astype(str).str.strip()
+    hit = info.loc[info["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"user": row["SFTP_ID"], "password": row["SFTP_PW"], "host": row["HOST_IP"]}
+
+
+def sftp_put(local_path: Path, remote_dir: str, remote_name: str) -> None:
+    """Upload local_path to remote_dir/remote_name on the DRR server."""
+    cred = read_sftp_credentials(SFTP_HOST_DESC)
+    transport = paramiko.Transport((cred["host"], SFTP_PORT))
+    try:
+        transport.connect(username=cred["user"], password=cred["password"])
+        sftp = paramiko.SFTPClient.from_transport(transport)
+        try:
+            sftp.chdir(remote_dir)
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
+    finally:
+        transport.close()
+    print(f"[EIMISR01] SFTP OK -> {SFTP_HOST_DESC} : {remote_dir}/{remote_name}")
 
 
 def main() -> None:
-    ensure_dyposxbr_cache()
-
-    actual_rdate = get_actual_reptdate(DYPOSXBR_CACHE)
-    reptdt_display = actual_rdate.strftime("%d/%m/%Y")
-
-    print(f"Report date (RDATE) : {actual_rdate}")
+    print(f"Report date (RDATE) : {RDATE}")
     print(f"REPTMON / REPTYEAR  : {REPTMON} / {REPTYEAR}")
     print(f"DYPOSXBR input file : {DYPOSXBR_SAS.name}")
 
     brhdata = read_branch_lookup(BRHFILE)
-    sabal = read_sabal(DYPOSXBR_CACHE, actual_rdate)
+    sabal = read_sabal(RDATE)
 
     allsa, sabal_open, excep = build_allsa_sabal_excep(sabal, brhdata)
 
-    write_report(ISR01_OUTPUT, reptdt_display, sabal_open, excep, allsa)
+    write_report(ISR01_OUTPUT, REPTDT, sabal_open, excep, allsa)
+
+    sftp_put(ISR01_OUTPUT, SFTP_REMOTE_DIR, ISR01_OUTPUT.name)
 
     del allsa, sabal_open, excep, sabal, brhdata
     gc.collect()
