@@ -20,7 +20,10 @@ import pyarrow.parquet as pq
 from pathlib import Path
 from datetime import date, datetime
 
-from REPTDATE import get_reptdate_values
+import posixpath
+import tempfile
+import paramiko
+
 from PBBELF import format_brchcd, format_regnew
 
 # %INC PGM(PBBELF); in the SAS source only drives PUT(BRANCH,BRCHCD.) and
@@ -32,8 +35,8 @@ from PBBELF import format_brchcd, format_regnew
 # ============================================================================
 # Production Path
 BASE_DIR            = Path("/exdwh/host")
-INPUT_DEPOSIT_DIR   = BASE_DIR / "cdm"      # MIS.FDWDRW&REPTMON
-OUTPUT_DIR          = Path("/host_pq/mis/output/deposit/report/EIBDRBDP")
+INPUT_DEPOSIT_DIR   = BASE_DIR / "dp/sasdata"       # MIS.FDWDRW&REPTMON
+OUTPUT_DIR          = Path("/host_pq/mis/output/report/EIBDRBDP")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # # Testing Path
@@ -44,18 +47,95 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+# Control files
+CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+CTL_SFTP_INFO  = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
+
+# Temporary parquet conversion (deleted automatically after the read)
+CHUNK_ROWS = 500_000
+TEMP_DIR   = None              # None = system temp; set a path if the default is too small
+
+# SFTP target: DRR (OPER.PBB.PARMLIB(DRR#SFTP))
+SFTP_HOST_DESC      = "Data Report Repository (DRR)"
+SFTP_PORT           = 22
+SFTP_DIR_BANK_TOTAL = "WMTB-SA&S/DEP - SAS/BANK TOTAL"      # STEP01 cd (base folder)
+# cd "../MISC/FD & FCY FD WITHDRAWAL" is relative to the folder above
+SFTP_DIR_MISC       = posixpath.normpath(
+    posixpath.join(SFTP_DIR_BANK_TOTAL, "../MISC/FD & FCY FD WITHDRAWAL")
+)                                                           # WMTB-SA&S/DEP - SAS/MISC/FD & FCY FD WITHDRAWAL
+
+# //*----------------------------------------------
+# //* FTP HOST DATASETS TO CRM DATAWAREHOUSE SERVER   (commented out in the original JCL)
+# //*----------------------------------------------
+# //*RUNSFTP  EXEC COZBATCH
+# //*CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(CSASSFTP)
+# //*cd TEXTFILE
+# //*cd RETAILBANK
+# //*PUT //SAP.PBB.EIBDRB01   EIBDRB01@%OMM.%OYY..TXT
+# //*PUT //SAP.PBB.EIBDRB2A   EIBDRB2A@%ODD.%OMM.%OYY..TXT
+# //*PUT //SAP.PBB.EIBDRB2B   EIBDRB2B@%ODD.%OMM.%OYY..TXT
+# //*EOB
+
+
 # ============================================================================
-# STEP 1: REPORT DATE  (no reptdate.parquet — derive from REPTDATE.py)
+# CONTROL-FILE HELPERS (batch date, SFTP credentials)
+# ============================================================================
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def get_sftp_info(host_desc: str) -> dict:
+    """Read SFTP credentials for HOST_DESC from ctl_dwh_sftp_info."""
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ("SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"):
+        ctl[col] = ctl[col].fillna("").astype(str).str.strip()
+    hit = ctl.loc[ctl["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"user": row["SFTP_ID"], "password": row["SFTP_PW"], "host": row["HOST_IP"]}
+
+
+def sftp_put(local_path: Path, remote_dir: str) -> None:
+    """cd <remote_dir> then PUT local_path under the same file name (DRR, text file as-is)."""
+    info = get_sftp_info(SFTP_HOST_DESC)
+    transport = paramiko.Transport((info["host"], SFTP_PORT))
+    try:
+        transport.connect(username=info["user"], password=info["password"])
+        sftp = paramiko.SFTPClient.from_transport(transport)
+        try:
+            sftp.chdir(remote_dir)
+            sftp.put(str(local_path), local_path.name)
+        finally:
+            sftp.close()
+    finally:
+        transport.close()
+    print(f"  SFTP {local_path.name} -> {SFTP_HOST_DESC}:{remote_dir}/{local_path.name}")
+
+
+# ============================================================================
+# STEP 1: REPORT DATE  (SOURCE_SYSTEM_CD = DP from ctl_dwh_batch_dttm)
 # ============================================================================
 print("Step 1: Deriving report date...")
 
-reptdate_values = get_reptdate_values()
-reptdate = reptdate_values.rdate
+reptdate = get_batch_date(BATCH_SOURCE)
 
 REPTYEAR = reptdate.strftime("%Y")          # PUT(REPTDATE,YEAR4.)
 REPTMON  = reptdate.strftime("%m")          # PUT(MONTH(REPTDATE),Z2.)
 RDATE    = reptdate.strftime("%d/%m/%y")    # PUT(REPTDATE,DDMMYY8.)
 RPTDATE  = reptdate                         # WHERE REPTDATE EQ &RPTDATE
+
+# EIBDRB2A@%ODD.%OMM.%OYY..TXT / EIBDRB2B@%ODD.%OMM.%OYY..TXT
+DDMMYY     = reptdate.strftime("%d%m%y")
+OUTPUT_RM  = OUTPUT_DIR / f"EIBDRB2A@{DDMMYY}.TXT"   # DD: RMWDRAW
+OUTPUT_FCY = OUTPUT_DIR / f"EIBDRB2B@{DDMMYY}.TXT"   # DD: FCYWDRAW
 
 print(f"  Report year  : {REPTYEAR}")
 print(f"  Report month : {REPTMON}")
@@ -65,42 +145,63 @@ print(f"  Report date  : {RDATE}")
 # STEP 2: RESOLVE INPUT FILE NAME
 # ============================================================================
 # MIS.FDWDRW&REPTMON encodes only the month in its filename (e.g. FDWDRW07),
-# not a day/year, so there is no "latest file" candidate set to pick from —
-# input_date.get_latest_file() does not apply. The filename is built directly
-# from REPTMON, the same convention already used for EIMISR01.
+# not a day/year. The filename is built directly from REPTMON.
 print("\nStep 2: Resolving FDWDRW input file...")
 
 fdwdrw_path = INPUT_DEPOSIT_DIR / f"fdwdrw{REPTMON}.sas7bdat"
 print(f"  FDWDRW : {fdwdrw_path.name}")
 
 # ============================================================================
-# STEP 3: CACHE SAS FILE TO PARQUET  (skip re-conversion if unchanged)
+# STEP 3: SAS -> TEMPORARY PARQUET (chunked), read via DuckDB, then deleted
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
+def sas_to_parquet(src: Path, dst: Path, tag: str, chunk_rows: int = CHUNK_ROWS) -> int:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk. Returns row count."""
+    print(f"  [{tag}] Converting {src.name} -> temporary parquet ...")
+    writer, schema, total = None, None, 0
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+            total += len(chunk)
+    finally:
+        if writer is not None:
+            writer.close()
+    print(f"  [{tag}] Done - {total:,} rows.")
+    return total
 
 
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    """Convert a .sas7bdat file to Parquet."""
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    df = pd.read_sas(sas_path, encoding="latin1")
-    table = pa.Table.from_pandas(df, preserve_index=False)
-    pq.write_table(table, cache_path, compression="snappy")
-    print(f"  [{tag}] Done — {len(df):,} rows cached.")
-
-
-print("\nStep 3: Caching FDWDRW to Parquet (if needed)...")
-
-FDWDRW_CACHE = CACHE_DIR / f"fdwdrw{REPTMON}.parquet"
-
-if not _cache_is_fresh(fdwdrw_path, FDWDRW_CACHE):
-    sas_to_parquet(fdwdrw_path, FDWDRW_CACHE, "FDWDRW")
-else:
-    print("  [FDWDRW] Cache fresh — skipping conversion.")
+def read_wdraw(sas_date: int) -> pl.DataFrame:
+    """MIS.FDWDRW&REPTMON where REPTDATE EQ &RPTDATE (temp parquet, removed afterwards)."""
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+        tmp_parquet = Path(tmp) / "fdwdrw.parquet"
+        if sas_to_parquet(fdwdrw_path, tmp_parquet, "FDWDRW") == 0:
+            return pl.DataFrame(schema={"BRANCH": pl.Int32, "CURCODE": pl.Utf8,
+                                        "PRODCD": pl.Int32, "ACCTTYPE": pl.Utf8,
+                                        "CUSTCODE": pl.Int32, "RSONCODE": pl.Utf8,
+                                        "TRANAMT": pl.Float64})
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                SELECT
+                    CAST(BRANCH             AS INTEGER) AS BRANCH,
+                    CAST(TRIM(CURCODE)      AS VARCHAR) AS CURCODE,
+                    CAST(PRODCD             AS INTEGER) AS PRODCD,
+                    CAST(TRIM(ACCTTYPE)     AS VARCHAR) AS ACCTTYPE,
+                    CAST(CUSTCODE           AS INTEGER) AS CUSTCODE,
+                    CAST(TRIM(RSONCODE)     AS VARCHAR) AS RSONCODE,
+                    CAST(TRANAMT            AS DOUBLE)  AS TRANAMT
+                FROM read_parquet('{tmp_parquet.as_posix()}')
+                WHERE REPTDATE = {sas_date}
+            """).pl()
+        finally:
+            con.close()
 
 # ============================================================================
 # STEP 4: BUILD WDRAW
@@ -112,20 +213,7 @@ print("\nStep 4: Building WDRAW (reporting-date filter)...")
 # compute SAS date value (days since 1960-01-01)
 sas_date = (reptdate - date(1960, 1, 1)).days
 
-con = duckdb.connect(database=":memory:")
-wdraw = con.execute(f"""
-    SELECT
-        CAST(BRANCH             AS INTEGER) AS BRANCH,
-        CAST(TRIM(CURCODE)      AS VARCHAR) AS CURCODE,
-        CAST(PRODCD             AS INTEGER) AS PRODCD,
-        CAST(TRIM(ACCTTYPE)     AS VARCHAR) AS ACCTTYPE,
-        CAST(CUSTCODE           AS INTEGER) AS CUSTCODE,
-        CAST(TRIM(RSONCODE)     AS VARCHAR) AS RSONCODE,
-        CAST(TRANAMT            AS DOUBLE)  AS TRANAMT
-    FROM read_parquet('{FDWDRW_CACHE}')
-    WHERE REPTDATE = {sas_date}
-""").pl()
-con.close()
+wdraw = read_wdraw(sas_date)
 
 wdraw = wdraw.with_columns([
     pl.lit(1).alias("TYPE"),
@@ -138,31 +226,6 @@ print(f"  WDRAW rows: {len(wdraw):,}")
 # ============================================================================
 # FORMAT HELPERS  (approximate SAS default/explicit numeric PUT widths)
 # ============================================================================
-# def _best12(value) -> str:
-#     """Unformatted numeric PUT default (~BEST12.)."""
-#     if value is None:
-#         value = 0
-#     if float(value).is_integer():
-#         text = str(int(value))
-#     else:
-#         text = f"{value:.6f}".rstrip("0").rstrip(".")
-#     return text.rjust(12)
-
-
-# def _comma16(value) -> str:
-#     """COMMA16. — comma-separated, 0 decimals, width 16."""
-#     if value is None:
-#         value = 0
-#     return f"{value:,.0f}".rjust(16)
-
-
-# def _fmt3(value) -> str:
-#     """FORMAT ... 3. — rounded integer, width 3."""
-#     if value is None:
-#         value = 0
-#     return f"{round(value):d}".rjust(3)
-
-
 def _fmt_count(value) -> str:
     """Integer count – no comma, no padding."""
     return str(int(value)) if value is not None else "0"
@@ -376,7 +439,8 @@ wdraw_rm = wdraw.filter(
     (pl.col("CURCODE") == "MYR") & (pl.col("PRODCD") != 394)
 )
 
-write_group_report(wdraw_rm, RTITLE_RM, OUTPUT_DIR / "EIBDRB2A.txt")  # DD: RMWDRAW
+write_group_report(wdraw_rm, RTITLE_RM, OUTPUT_RM)                    # DD: RMWDRAW
+sftp_put(OUTPUT_RM, SFTP_DIR_MISC)
 
 # ============================================================================
 # STEP 9: FCY FIXED DEPOSIT REPORT  (FCYGROUP: CURCODE<>'MYR')
@@ -388,6 +452,7 @@ RTITLE_FCY = "FCY FD WITHDRAWALS"
 
 wdraw_fcy = wdraw.filter(pl.col("CURCODE") != "MYR")
 
-write_group_report(wdraw_fcy, RTITLE_FCY, OUTPUT_DIR / "EIBDRB2B.txt")  # DD: FCYWDRAW
+write_group_report(wdraw_fcy, RTITLE_FCY, OUTPUT_FCY)                 # DD: FCYWDRAW
+sftp_put(OUTPUT_FCY, SFTP_DIR_MISC)
 
 print("\nEIBDRB02 complete.\n")
