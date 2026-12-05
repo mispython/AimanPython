@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 Program : EIBDRBDP.py
 Purpose : Driver job for the RM/FCY FD daily reports. Mirrors the JCL job
@@ -19,7 +20,7 @@ import pandas as pd
 # PATH CONFIGURATION
 # ============================================================================
 # Production Path
-OUTPUT_DIR     = Path("/host_pq/mis/output/deposit/report/EIBDRBDP")
+OUTPUT_DIR     = Path("/host_pq/mis/output/report/EIBDRBDP")
 CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
 BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
 
