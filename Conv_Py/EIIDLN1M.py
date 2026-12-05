@@ -7,31 +7,100 @@ Purpose : Daily Movement in Bank's Loans/OD Accounts Report (PIBB)
 
 import os
 import gc
-import re
+import sys
+import tempfile
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pathlib import Path
-from datetime import timedelta
 
-from REPTDATE import get_reptdate_values
-from input_date import get_latest_file
-# from output_date import build_output_file
+# ============================================================================
+# DWH CONTROL FILES  (batch date + SFTP credentials)
+# ============================================================================
+BATCH_DATE_CTL_FILE = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+SFTP_CONTROL_FILE   = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+
+
+def get_batch_date_dwh(source_system_cd: str) -> str:
+    """Return BATCH_DTTM ("YYYY-MM-DD HH:MM:SS") for the given SOURCE_SYSTEM_CD."""
+    if not BATCH_DATE_CTL_FILE.exists():
+        raise FileNotFoundError(f"Batch date control file not found: {BATCH_DATE_CTL_FILE}")
+
+    ctl = pd.read_sas(BATCH_DATE_CTL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    rows = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd]
+    if rows.empty:
+        raise RuntimeError(
+            f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {BATCH_DATE_CTL_FILE}"
+        )
+
+    batch_dttm = pd.to_datetime(rows.iloc[0]["BATCH_DTTM"])
+    return batch_dttm.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row from the DWH control file."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl = pd.read_sas(SFTP_CONTROL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError("SFTP control file is missing columns: " + ", ".join(missing_columns))
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}")
+
+    row = rows.iloc[0]
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id = clean(row["SFTP_ID"])
+    sftp_pw = clean(row["SFTP_PW"])
+    host_ip = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip))
+        if not value
+    ]
+    if empty_values:
+        raise RuntimeError(f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}")
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
 
 # ============================================================================
 # PATH CONFIGURATION
 # ============================================================================
 # Input directories - Production
 BASE_DIR          = Path("/dwh")
-INPUT_LOAN_DIR    = BASE_DIR / "ilnd_ln"
-INPUT_CISLN_DIR   = BASE_DIR / "rs_cis" / f"cisr1ln{REPTMON}{REPTWEEK}{REPTYEAR}"
-INPUT_CISDP_DIR   = BASE_DIR / "rs_cis" / f"cisr1ca{REPTMON}{REPTWEEK}{REPTYEAR}"
+INPUT_LOAN_DIR    = BASE_DIR / "ilnd_ln"         # Kena konfemkan dengan adli
+INPUT_CIS_DIR     = BASE_DIR / "rs_cis"          # CISLN / CISDP are the shared PBB datasets
 INPUT_BRANCH_FILE = Path("/sasdata/rawdata/lookup") / "LKP_BRANCH"
 
 OUTPUT_DIR  = Path("/host_pq/mis/output/iln/report")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Scratch area for the temporary parquet files (None = system temp).
+# CISLN is ~14 GB, so point this at a volume with enough free space.
+TEMP_DIR = None
+
+# Report date source and SFTP target (JCL step RUNSFTP -> DRR)
+SOURCE_SYSTEM_CD = "LN"
+DRR_HOST_DESC    = "Data Report Repository (DRR)"
+DRR_REMOTE_DIR   = "BBRS-BBR/ILN1M"
 
 # # Input directories - Testing
 # BASE_DIR    = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
@@ -66,17 +135,19 @@ ROW_LIMIT    = int(os.environ.get("ROW_LIMIT", 0))   # 0 = no limit (test mode v
 # ============================================================================
 PAGE_SIZE      = 60    # lines per page (SAS default)
 HEADER_LINES   = 10    # header block occupies 10 lines
+RECORD_LEN     = 133   # LRECL=133 (ASA byte + 132 print columns)
 
 # ============================================================================
-# STEP 1: REPORT DATE  (no reptdate.parquet — derive from REPTDATE.py)
+# STEP 1: REPORT DATE  (LN batch date from ctl_dwh_batch_dttm)
+# SAS: REPTDATE = LOAN.REPTDATE ; REPTPDAT = REPTDATE-1
 # ============================================================================
 print("Step 1: Deriving report date...")
 
-reptdate_values = get_reptdate_values()
-reptdate  = reptdate_values.reptdate                     # yesterday
-reptpdat  = reptdate - timedelta(days=1)                 # day before yesterday
+batch_dt = datetime.strptime(get_batch_date_dwh(SOURCE_SYSTEM_CD), "%Y-%m-%d %H:%M:%S")
+reptdate = batch_dt.date()
+reptpdat = reptdate - timedelta(days=1)
 
-RDATE     = reptdate.strftime("%d/%m/%y")
+RDATE     = reptdate.strftime("%d/%m/%y")      # DDMMYY8.
 REPTDAY   = reptdate.strftime("%d")
 REPTMON   = reptdate.strftime("%m")
 REPTYEAR  = reptdate.strftime("%y")
@@ -84,7 +155,19 @@ REPTPDAY  = reptpdat.strftime("%d")
 REPTPMON  = reptpdat.strftime("%m")
 REPTPYEA  = reptpdat.strftime("%y")
 
-OUTPUT_FILE = OUTPUT_DIR / f"ILN1M{REPTDAY}{REPTMON}.txt"
+# Week token used in the CIS dataset names (same day ranges as EIWFRMCR.py)
+if 1 <= reptdate.day <= 8:
+    REPTWEEK = "1"
+elif 9 <= reptdate.day <= 15:
+    REPTWEEK = "2"
+elif 16 <= reptdate.day <= 22:
+    REPTWEEK = "3"
+else:
+    REPTWEEK = "4"
+
+# JCL: PUT //SAP.PIBB.LN1M.DAILY(+1)  ILN1M%ODD.%OMM..TXT  ->  ILN1M<DD><MM>.TXT
+OUTPUT_FILE      = OUTPUT_DIR / f"ILN1M{REPTDAY}{REPTMON}.txt"
+REMOTE_FILE_NAME = f"ILN1M{REPTDAY}{REPTMON}.TXT"
 
 print(f"  Report date  : {RDATE}")
 print(f"  Current      : {REPTMON}/{REPTDAY}/{REPTYEAR}")
@@ -92,187 +175,135 @@ print(f"  Previous     : {REPTPMON}/{REPTPDAY}/{REPTPYEA}")
 print(f"  Output file  : {OUTPUT_FILE.name}")
 
 # ============================================================================
-# STEP 2: RESOLVE INPUT FILE NAMES  (LOAN = latest, LOANX = day before)
-# PIBB prefix convention: "iln" (PBB "ln" + leading "i")
+# STEP 2: RESOLVE INPUT FILES  (LOAN = report date, LOANX = report date - 1)
+# PIBB prefix convention: "iln"
 # ============================================================================
-print("\nStep 2: Resolving LOAN / LOANX file names...")
+print("\nStep 2: Resolving input files...")
 
-loan_path  = get_latest_file(INPUT_LOAN_DIR, prefix="iln")
 
-# Derive the date embedded in the LOAN filename, then find the file whose
-# encoded date is exactly one calendar day earlier.
-_ln_date_match = re.search(r"iln(\d{6})", loan_path.stem, re.IGNORECASE)
-if not _ln_date_match:
-    raise ValueError(f"Cannot parse date from LOAN filename: {loan_path.name}")
+def _find_input(directory: Path, stem: str) -> Path:
+    """Return the file in *directory* whose name starts with *stem*."""
+    matches = sorted(directory.glob(f"{stem}*"))
+    if not matches:
+        raise FileNotFoundError(f"Input file not found in {directory} (expected prefix '{stem}')")
+    return matches[0]
 
-_ln_date_str  = _ln_date_match.group(1)          # e.g. "260625"  (yymmdd)
-_ln_year      = 2000 + int(_ln_date_str[0:2])
-_ln_month     = int(_ln_date_str[2:4])
-_ln_day       = int(_ln_date_str[4:6])
 
-from datetime import date as _date_cls
-_loan_date  = _date_cls(_ln_year, _ln_month, _ln_day)
-_loanx_date = _loan_date - timedelta(days=1)
-_loanx_stem = f"iln{_loanx_date.strftime('%y%m%d')}"
-
-loanx_candidates = list(INPUT_LOAN_DIR.glob(f"{_loanx_stem}*"))
-if not loanx_candidates:
-    raise FileNotFoundError(
-        f"LOANX file not found in {INPUT_LOAN_DIR} "
-        f"(expected prefix '{_loanx_stem}')"
-    )
-loanx_path = loanx_candidates[0]
+loan_path  = _find_input(INPUT_LOAN_DIR, f"iln{REPTYEAR}{REPTMON}{REPTDAY}")
+loanx_path = _find_input(INPUT_LOAN_DIR, f"iln{REPTPYEA}{REPTPMON}{REPTPDAY}")
+cisln_path = _find_input(INPUT_CIS_DIR,  f"cisr1ln{REPTMON}{REPTWEEK}{REPTYEAR}")
+cisdp_path = _find_input(INPUT_CIS_DIR,  f"cisr1ca{REPTMON}{REPTWEEK}{REPTYEAR}")
 
 print(f"  LOAN  : {loan_path.name}")
 print(f"  LOANX : {loanx_path.name}")
+print(f"  CISLN : {cisln_path.name}")
+print(f"  CISDP : {cisdp_path.name}")
 
 # ============================================================================
-# HELPER: CACHE STAMP  (skip re-conversion if .sas7bdat hasn't changed)
+# HELPER: STREAM .sas7bdat -> TEMPORARY PARQUET  (deleted automatically)
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
+print("\nStep 3: Converting .sas7bdat into parquet...")
 
-# ============================================================================
-# HELPER: STREAM .sas7bdat → PARQUET  (memory-efficient chunked conversion)
-# ============================================================================
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
+
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str) -> None:
     """Convert a large .sas7bdat to Parquet in streaming chunks."""
-    print(f"  [{tag}] Converting {sas_path.name} → {cache_path.name} ...")
-    writer  = None
-    schema  = None
-    total   = 0
-    rows_read = 0
+    print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
+    writer = None
+    schema = None
+    total = 0
 
-    reader = pd.read_sas(
-        sas_path,
-        encoding="latin1",
-        chunksize=CHUNK_ROWS,
-    )
-    for chunk in reader:
-        if ROW_LIMIT and rows_read >= ROW_LIMIT:
-            break
-        if ROW_LIMIT:
-            chunk = chunk.iloc[: ROW_LIMIT - rows_read]
-        rows_read += len(chunk)
+    try:
+        for chunk in pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS):
+            if ROW_LIMIT and total >= ROW_LIMIT:
+                break
+            if ROW_LIMIT:
+                chunk = chunk.iloc[: ROW_LIMIT - total]
 
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
 
-        if schema is None:
-            # Lock schema on first chunk
-            schema = table.schema
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        else:
-            # Cast subsequent chunks to match the locked schema
-            cast_arrays = []
-            for i, field in enumerate(schema):
-                col = table.column(field.name)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: Cannot cast '{field.name}' "
-                              f"from {col.type} to {field.type}: {e} — filling nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=schema)
+            if schema is None:
+                # Never lock a 'null' type from a chunk that was blank for a text column
+                fields = [
+                    pa.field(f.name, pa.string()) if pa.types.is_null(f.type) else f
+                    for f in table.schema
+                ]
+                schema = pa.schema(fields)
+                table = table.cast(schema, safe=False)
+                writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
+            else:
+                arrays = []
+                for field in schema:
+                    col = table.column(field.name)
+                    if col.type != field.type:
+                        try:
+                            col = col.cast(field.type, safe=False)
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"[{tag}] Cannot cast '{field.name}' from {col.type} "
+                                f"to {field.type}: {exc}"
+                            ) from exc
+                    arrays.append(col)
+                table = pa.Table.from_arrays(arrays, schema=schema)
 
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
+            writer.write_table(table)
+            total += len(chunk)
+            del chunk, table
+            gc.collect()
+    finally:
+        if writer is not None:
+            writer.close()
 
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done — {total:,} rows cached.")
+    print(f"  [{tag}] Done - {total:,} rows.")
 
-# ============================================================================
-# STEP 3: CACHE LARGE SAS FILES TO PARQUET
-# ============================================================================
-print("\nStep 3: Caching large SAS files to Parquet (if needed)...")
 
-LOAN_CACHE  = CACHE_DIR / f"{loan_path.stem}.parquet"
-LOANX_CACHE = CACHE_DIR / f"{loanx_path.stem}.parquet"
-CISLN_CACHE = CACHE_DIR / "cisln.parquet"
-CISDP_CACHE = CACHE_DIR / "cisdp.parquet"
+@contextmanager
+def temp_parquet(sas_path: Path, tag: str):
+    """Yield the path of a temporary Parquet copy of *sas_path*; removed on exit."""
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+        parquet_path = Path(tmp) / f"{tag.lower()}.parquet"
+        sas_to_parquet(sas_path, parquet_path, tag)
+        yield parquet_path
 
-# LOAN  (~2 GB)
-if not _cache_is_fresh(loan_path, LOAN_CACHE):
-    sas_to_parquet(loan_path, LOAN_CACHE, "LOAN")
-else:
-    print(f"  [LOAN ] Cache fresh — skipping conversion.")
-
-# LOANX (~2 GB)
-if not _cache_is_fresh(loanx_path, LOANX_CACHE):
-    sas_to_parquet(loanx_path, LOANX_CACHE, "LOANX")
-else:
-    print(f"  [LOANX] Cache fresh — skipping conversion.")
-
-# CISLN (~14.2 GB) — fixed filename, no date pattern (shared PBB dataset)
-if not _cache_is_fresh(INPUT_CISLN_DIR, CISLN_CACHE):
-    sas_to_parquet(INPUT_CISLN_DIR, CISLN_CACHE, "CISLN")
-else:
-    print(f"  [CISLN] Cache fresh — skipping conversion.")
-
-# CISDP (~1.2 GB) — fixed filename, no date pattern (shared PBB dataset)
-if not _cache_is_fresh(INPUT_CISDP_DIR, CISDP_CACHE):
-    sas_to_parquet(INPUT_CISDP_DIR, CISDP_CACHE, "CISDP")
-else:
-    print(f"  [CISDP] Cache fresh — skipping conversion.")
 
 # ============================================================================
 # STEP 4: BUILD CISNM  (customer-name lookup)
-# DATA CISNM;
-#   KEEP ACCTNO CUSTNAME SECCUST;
-#   SET CISDP.DEPOSIT CISLN.LOAN;
-#   CUSTNAME=CUSTNAM1;
-# PROC SORT NODUPKEY; BY ACCTNO;  (keep first after sort BY ACCTNO SECCUST CUSTNAME)
+# SAS: SET CISDP.DEPOSIT CISLN.LOAN; PROC SORT BY ACCTNO SECCUST CUSTNAME;
+#      PROC SORT NODUPKEY BY ACCTNO  -> first row per ACCTNO
+# SAS sorts missing/blank first, so NULLS FIRST is required (DuckDB default is NULLS LAST).
 # ============================================================================
-print("\nStep 4: Building CISNM (customer name lookup)...")
+def build_cisnm() -> pl.DataFrame:
+    with temp_parquet(cisdp_path, "CISDP") as cisdp_pq, \
+         temp_parquet(cisln_path, "CISLN") as cisln_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH combined AS (
+                    SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                           CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
+                           CAST(SECCUST  AS VARCHAR) AS SECCUST
+                    FROM read_parquet('{cisdp_pq.as_posix()}')
+                    UNION ALL
+                    SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                           CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
+                           CAST(SECCUST  AS VARCHAR) AS SECCUST
+                    FROM read_parquet('{cisln_pq.as_posix()}')
+                ),
+                ranked AS (
+                    SELECT *,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ACCTNO
+                               ORDER BY SECCUST NULLS FIRST, CUSTNAME NULLS FIRST
+                           ) AS rn
+                    FROM combined
+                )
+                SELECT ACCTNO, CUSTNAME, SECCUST FROM ranked WHERE rn = 1
+            """).pl()
+        finally:
+            con.close()
 
-con = duckdb.connect(database=":memory:")
-
-cisnm = con.execute(f"""
-    WITH combined AS (
-        SELECT
-            CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-            CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
-            CAST(SECCUST  AS VARCHAR) AS SECCUST
-        FROM read_parquet('{CISDP_CACHE}')
-
-        UNION ALL
-
-        SELECT
-            CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-            CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
-            CAST(SECCUST  AS VARCHAR) AS SECCUST
-        FROM read_parquet('{CISLN_CACHE}')
-    ),
-    ranked AS (
-        SELECT *,
-               ROW_NUMBER() OVER (
-                   PARTITION BY ACCTNO
-                   ORDER BY SECCUST, CUSTNAME
-               ) AS rn
-        FROM combined
-    )
-    SELECT ACCTNO, CUSTNAME, SECCUST
-    FROM ranked
-    WHERE rn = 1
-""").pl()
-
-con.close()
-gc.collect()
-
-print(f"  CISNM rows: {len(cisnm):,}")
 
 # ============================================================================
-# STEP 5: BUILD SASC  (current-period loan summary)
-# DATA SASC; SET LOAN.LOAN&REPTMON&REPTDAY; ...
-#
+# STEP 5: BUILD SASC  (current-period loan summary, one row per BRANCH+ACCTNO)
 # FLAG-01: ACCTYPE column does not exist in the parquet file.
 # Original SAS derives CATG from ACCTYPE ('OD'/'LN') + PRODUCT.
 # LNTYPE is used as substitute based on observed values:
@@ -284,95 +315,105 @@ print(f"  CISNM rows: {len(cisnm):,}")
 # This mapping has NOT been formally verified against the original
 # SAS ACCTYPE derivation. Output may differ if the assumption is wrong.
 # ============================================================================
-print("\nStep 5: Building SASC (current period)...")
+def build_sasc() -> pl.DataFrame:
+    with temp_parquet(loan_path, "LOAN") as loan_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH categorised AS (
+                    SELECT
+                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                        CAST(BRANCH   AS INTEGER) AS BRANCH,
+                        'C'                       AS TDI,
+                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
+                        CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
+                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
+                        CASE
+                            WHEN LNTYPE = 'OD'
+                                 AND CAST(PRODUCT AS INTEGER) NOT IN (107,173) THEN 'OD'
+                            WHEN LNTYPE = 'HP'                             THEN 'HP'
+                            WHEN LNTYPE = 'RC'                             THEN 'RC'
+                            WHEN LNTYPE IN ('HL','FL','ST','FR','FT','FS') THEN 'TL'
+                            ELSE NULL
+                        END AS CATG
+                    FROM read_parquet('{loan_pq.as_posix()}')
+                )
+                SELECT
+                    ACCTNO, BRANCH, 'C' AS TDI,
+                    MAX(APPRLIMT)   AS APPRLIMT,
+                    MAX(APPRLIM2)   AS APPRLIM2,
+                    ANY_VALUE(CATG) AS CATG,
+                    SUM(BALANCE)    AS ACCBAL,
+                    SUM(APPRLIMT)   AS LIMTBAL
+                FROM categorised
+                WHERE CATG IS NOT NULL
+                GROUP BY ACCTNO, BRANCH
+            """).pl()
+        finally:
+            con.close()
 
-con = duckdb.connect(database=":memory:")
-
-sasc = con.execute(f"""
-    WITH categorised AS (
-        SELECT
-            CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-            CAST(BRANCH   AS INTEGER) AS BRANCH,
-            'C'                       AS TDI,
-            CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
-            CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
-            CAST(BALANCE  AS DOUBLE)  AS BALANCE,
-            CASE
-                WHEN LNTYPE = 'OD'
-                     AND CAST(PRODUCT AS INTEGER) NOT IN (107,173) THEN 'OD'
-                WHEN LNTYPE = 'HP'                                 THEN 'HP'
-                WHEN LNTYPE = 'RC'                                 THEN 'RC'
-                WHEN LNTYPE IN ('HL','FL','ST','FR','FT','FS')     THEN 'TL'
-                ELSE NULL
-            END AS CATG
-        FROM read_parquet('{LOAN_CACHE}')
-    ),
-    filtered AS (
-        SELECT ACCTNO, BRANCH, TDI, APPRLIMT, APPRLIM2, BALANCE, CATG
-        FROM categorised
-        WHERE CATG IS NOT NULL
-    )
-    SELECT
-        ACCTNO,
-        BRANCH,
-        TDI,
-        MAX(APPRLIMT)   AS APPRLIMT,
-        MAX(APPRLIM2)   AS APPRLIM2,
-        ANY_VALUE(CATG) AS CATG,
-        SUM(BALANCE)    AS ACCBAL,
-        SUM(APPRLIMT)   AS LIMTBAL
-    FROM filtered
-    GROUP BY ACCTNO, BRANCH, TDI, CATG
-""").pl()
-
-con.close()
-gc.collect()
-print(f"  SASC rows: {len(sasc):,}")
 
 # ============================================================================
 # STEP 6: BUILD SASP  (previous-period loan summary)
-# DATA SASP; SET LOANX.LOAN&REPTPMON&REPTPDAY; ...
-# Same FLAG-01 applies — LNTYPE used in place of ACCTYPE.
+# SAS: IF FIRST.BRANCH OR FIRST.ACCTNO THEN PACCBAL=0.00;   <-- PLIMBAL is NOT reset
+#      PACCBAL + BALANCE;  PLIMBAL + APPRLIMT;
+# PLIMBAL is a retained sum that is never reset, so at each BRANCH+ACCTNO output it
+# holds the RUNNING TOTAL of APPRLIMT over all SASP rows up to that account (sorted
+# BY BRANCH ACCTNO). This original SAS behaviour is preserved on purpose.
 # ============================================================================
+def build_sasp() -> pl.DataFrame:
+    with temp_parquet(loanx_path, "LOANX") as loanx_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH categorised AS (
+                    SELECT
+                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                        CAST(BRANCH   AS INTEGER) AS BRANCH,
+                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
+                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
+                        CASE
+                            WHEN LNTYPE = 'OD'
+                                 AND CAST(PRODUCT AS INTEGER) NOT IN (107,173) THEN 'OD'
+                            WHEN LNTYPE = 'HP'                             THEN 'HP'
+                            WHEN LNTYPE = 'RC'                             THEN 'RC'
+                            WHEN LNTYPE IN ('HL','FL','ST','FR','FT','FS') THEN 'TL'
+                            ELSE NULL
+                        END AS CATG
+                    FROM read_parquet('{loanx_pq.as_posix()}')
+                ),
+                grouped AS (
+                    SELECT ACCTNO, BRANCH, 'P' AS TDI,
+                           ANY_VALUE(CATG)              AS CATG,
+                           SUM(BALANCE)                 AS PACCBAL,
+                           COALESCE(SUM(APPRLIMT), 0)   AS GRPLIM
+                    FROM categorised
+                    WHERE CATG IS NOT NULL
+                    GROUP BY ACCTNO, BRANCH
+                )
+                SELECT ACCTNO, BRANCH, TDI, CATG, PACCBAL,
+                       SUM(GRPLIM) OVER (
+                           ORDER BY BRANCH, ACCTNO
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) AS PLIMBAL
+                FROM grouped
+            """).pl()
+        finally:
+            con.close()
+
+
+print("\nStep 4: Building CISNM (customer name lookup)...")
+cisnm = build_cisnm()
+gc.collect()
+print(f"  CISNM rows: {len(cisnm):,}")
+
+print("\nStep 5: Building SASC (current period)...")
+sasc = build_sasc()
+gc.collect()
+print(f"  SASC rows: {len(sasc):,}")
+
 print("\nStep 6: Building SASP (previous period)...")
-
-con = duckdb.connect(database=":memory:")
-
-sasp = con.execute(f"""
-    WITH categorised AS (
-        SELECT
-            CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-            CAST(BRANCH   AS INTEGER) AS BRANCH,
-            'P'                       AS TDI,
-            CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
-            CAST(BALANCE  AS DOUBLE)  AS BALANCE,
-            CASE
-                WHEN LNTYPE = 'OD'
-                     AND CAST(PRODUCT AS INTEGER) NOT IN (107,173) THEN 'OD'
-                WHEN LNTYPE = 'HP'                                 THEN 'HP'
-                WHEN LNTYPE = 'RC'                                 THEN 'RC'
-                WHEN LNTYPE IN ('HL','FL','ST','FR','FT','FS')     THEN 'TL'
-                ELSE NULL
-            END AS CATG
-        FROM read_parquet('{LOANX_CACHE}')
-    ),
-    filtered AS (
-        SELECT ACCTNO, BRANCH, TDI, APPRLIMT, BALANCE, CATG
-        FROM categorised
-        WHERE CATG IS NOT NULL
-    )
-    SELECT
-        ACCTNO,
-        BRANCH,
-        TDI,
-        ANY_VALUE(CATG) AS CATG,
-        SUM(BALANCE)    AS PACCBAL,
-        SUM(APPRLIMT)   AS PLIMBAL
-    FROM filtered
-    GROUP BY ACCTNO, BRANCH, TDI, CATG
-""").pl()
-
-con.close()
+sasp = build_sasp()
 gc.collect()
 print(f"  SASP rows: {len(sasp):,}")
 
@@ -508,146 +549,126 @@ print(f"  Final report rows: {len(final):,}")
 # SAS FILE PRINT with HEADER= label implies ASA carriage control.
 # '1' = new page, ' ' = single space, '0' = double space.
 # ============================================================================
-print("\nStep 11: Generating report...")
+def _put(*items) -> str:
+    """Build one 133-byte record. items = (logical @column, text); ASA byte is index 0."""
+    buf = [" "] * RECORD_LEN
+    for pos, text in items:
+        for i, ch in enumerate(text):
+            if pos + i < RECORD_LEN:
+                buf[pos + i] = ch
+    return "".join(buf)
+
 
 def _fmt_comma(value, width: int, decimals: int = 0) -> str:
-    """Format number with comma separators, right-justified to *width*."""
-    if value is None:
-        return " " * width
-    try:
-        v = float(value)
-    except (TypeError, ValueError):
-        return " " * width
-    if decimals > 0:
-        s = f"{v:,.{decimals}f}"
-    else:
-        s = f"{int(round(v)):,}"
-    return s.rjust(width)
+    """SAS COMMAw.d: round half away from zero, comma separators, right-justified."""
+    if value is None or value != value:
+        return ".".rjust(width)
+    quantum = Decimal(1).scaleb(-decimals)
+    dec = Decimal(repr(float(value))).quantize(quantum, rounding=ROUND_HALF_UP)
+    if dec == 0:
+        dec = abs(dec)
+    return f"{dec:,.{decimals}f}".rjust(width)
 
 
 def _build_header(category: str) -> list[str]:
-    """
-    Build the NEWPAGE header block (ASA control char fused to each line).
-    Mirrors the SAS HEADER=NEWPAGE label exactly.
-    """
-    rdate_str = RDATE
-    lines = []
+    """SAS HEADER=NEWPAGE block (10 lines); '1' = ASA page eject."""
+    return [
+        _put((0, "1"), (2, "PUBLIC ISLAMIC BANK BERHAD - RETAIL BANKING DIVISION")),
+        _put((2, "REPORT TITLE : EIIDLN1M")),
+        _put((2, f"DAILY MOVEMENT IN BANK'S LOANS/OD ACCOUNTS @ {RDATE}")),
+        _put((2, "NET INCREASED/(DECREASED) OF RM1 MILLION & ABOVE PER CUSTOMER")),
+        _put((2, "*")),
+        _put((2, f"{category:<16s}"[:16])),
+        _put((2, "-" * 131)),
+        _put((2, "BRH  BRH")),
+        _put((2, "CODE ABBR CUSTOMER NAME"),
+             (54, "ACCOUNT NO.   APPROVE LIMIT  CURRENT BALANCE"),
+             (103, "PREVIOUS BAL    NET (INC/DEC)")),
+        _put((2, "-" * 131)),
+    ]
 
-    # '1' triggers new page (page eject before first data line on each page)
-    lines.append(f"1 PUBLIC ISLAMIC BANK BERHAD - RETAIL BANKING DIVISION")
-    lines.append(f"  REPORT TITLE : EIIDLN1M")
-    lines.append(f"  DAILY MOVEMENT IN BANK'S LOANS/OD ACCOUNTS @ {rdate_str}")
-    lines.append(f"  NET INCREASED/(DECREASED) OF RM1 MILLION & ABOVE PER CUSTOMER")
-    lines.append(f"  *")
-    lines.append(f"  {category:<16s}")
-    lines.append(f"  {'-' * 131}")
-    lines.append(f"  BRH   BRH")
-    lines.append(
-        f"  CODE  ABBR  CUSTOMER NAME"
-        + " " * 28
-        + "ACCOUNT NO.   APPROVE LIMIT  CURRENT BALANCE"
-        + "     PREVIOUS BAL    NET (INC/DEC)"
+
+def _build_detail(row: dict) -> str:
+    return _put(
+        (2,   f"{int(row['BRANCH'] or 0):03d}"),                   # Z3.
+        (7,   (row.get("BRNAME") or "")[:3]),                      # $3.
+        (12,  (row.get("CUSTNAME") or "")[:40]),                   # $40.
+        (54,  f"{int(row['ACCTNO'] or 0):>10d}"),                  # 10.
+        (66,  _fmt_comma(row.get("LIMTBAL"), 15, 0)),              # COMMA15.0
+        (83,  _fmt_comma(row.get("ACCBAL"), 15, 2)),               # COMMA15.2
+        (100, _fmt_comma(row.get("PACCBAL"), 15, 2)),              # COMMA15.2
+        (117, _fmt_comma(row.get("MOVEAMTS"), 15, 2)),             # COMMA15.2
     )
-    lines.append(f"  {'-' * 131}")
-    return lines          # 10 lines
 
 
-rows_iter   = final.iter_rows(named=True)
-lines_on_page  = 0
-current_cat    = None
-first_data_row = True   # for '0' ASA on very first detail line per category
+print("\nStep 11: Generating report...")
 
 output_lines: list[str] = []
+current_cat = None
+lines_on_page = 0
 
-for row in rows_iter:
+for row in final.iter_rows(named=True):
     category = row["CATEGORY"] or ""
-
-    # New category → SAS PUT _PAGE_  ⟹  header with '1' prefix
-    if category != current_cat:
+    # IF FIRST.CATEGORY THEN PUT _PAGE_  /  page overflow -> new header
+    if category != current_cat or lines_on_page >= PAGE_SIZE:
         header_block = _build_header(category)
-        # First line carries the '1' (page eject), rest carry ' '
-        output_lines.append(header_block[0])          # '1...'
-        for hl in header_block[1:]:
-            output_lines.append(" " + hl[1:] if hl.startswith(" ") else " " + hl)
-        current_cat    = category
-        lines_on_page  = HEADER_LINES
-        first_data_row = True
-
-    # Mid-page overflow (would exceed PAGE_SIZE → new header)
-    elif lines_on_page >= PAGE_SIZE:
-        header_block = _build_header(category)
-        output_lines.append(header_block[0])
-        for hl in header_block[1:]:
-            output_lines.append(" " + hl[1:] if hl.startswith(" ") else " " + hl)
-        lines_on_page  = HEADER_LINES
-        first_data_row = True
-
-    # ── detail line ──────────────────────────────────────────────────────────
-    # SAS PUT @002 BRANCH Z3. @007 BRNAME $3. @012 CUSTNAME $40. ...
-    # Columns are 1-based in SAS; we build the full 133-char buffer.
-    buf = [" "] * 133     # position 1 = index 0 (ASA char)
-
-    asa = "  0" if first_data_row else "   "
-    buf[0] = asa
-    first_data_row = False
-
-    # @002 BRANCH Z3.  (positions 2-4, 0-based index 1-3)
-    branch_str = f"{int(row['BRANCH'] or 0):03d}"
-    buf[1:4] = list(branch_str)
-
-    # @007 BRNAME $3.  (positions 7-9, 0-based 6-8)
-    brname_str = str(row.get("BRNAME") or "")[:3]
-    buf[6:9] = list(f"{brname_str:<3s}")
-
-    # @012 CUSTNAME $40.  (positions 12-51, 0-based 11-50)
-    custname_str = str(row.get("CUSTNAME") or "")[:40]
-    buf[11:51] = list(f" {custname_str:<40s}")
-
-    # @054 ACCTNO 10.  (positions 54-63, 0-based 53-62, right-justified)
-    acctno_str = f"{int(row['ACCTNO'] or 0):>10d}"
-    buf[53:63] = list(acctno_str)
-
-    # @066 LIMTBAL COMMA15.0  (positions 66-80, 0-based 65-79)
-    limtbal_str = _fmt_comma(row.get("LIMTBAL"), 15, 0)
-    buf[65:80] = list(limtbal_str)
-
-    # @083 ACCBAL COMMA15.2  (positions 83-97, 0-based 82-96)
-    accbal_str = _fmt_comma(row.get("ACCBAL"), 15, 2)
-    buf[82:97] = list(accbal_str)
-
-    # @100 PACCBAL COMMA15.2  (positions 100-114, 0-based 99-113)
-    paccbal_str = _fmt_comma(row.get("PACCBAL"), 15, 2)
-    buf[99:114] = list(paccbal_str)
-
-    # @117 MOVEAMTS COMMA15.2  (positions 117-131, 0-based 116-130)
-    moveamts_str = _fmt_comma(row.get("MOVEAMTS"), 15, 2)
-    buf[116:131] = list(moveamts_str)
-
-    output_lines.append("".join(buf))
+        output_lines.extend(header_block)
+        current_cat = category
+        lines_on_page = len(header_block)
+    output_lines.append(_build_detail(row))
     lines_on_page += 1
 
 # ============================================================================
 # WRITE OUTPUT
 # ============================================================================
-with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
+with open(OUTPUT_FILE, "w", encoding="latin1", newline="\n") as fh:
     for ln in output_lines:
         fh.write(ln + "\n")
 
 print(f"\n  Output written : {OUTPUT_FILE}")
 print(f"  Total lines    : {len(output_lines):,}")
-
 print("\n  --- Report Preview ---")
 for ln in output_lines:
     print(ln)
 
-# ============================================================================
-# STEP 12: CLEAN UP CACHE  (free disk space; re-created on next run if stale)
-# ============================================================================
-# Cache files are intentionally kept across runs so that a second execution
-# on the same day skips the expensive SAS→Parquet conversion step.
-# Remove them manually or let the freshness check handle eviction.
-
 del final
 gc.collect()
+
+# ============================================================================
+# FTP REPORTS TO DATAWAREHOUSE SERVER  (commented out in the original JCL)
+# ============================================================================
+# cd TEXTFILE
+# cd FIN
+# PUT //SAP.PIBB.LN1M.DAILY(+1) ILN1M%ODD.%OMM..TXT
+
+# ============================================================================
+# STEP 12: FTP HOST DATASET TO DATA REPORT REPOSITORY SYSTEM (DRR)
+# JCL: cd BBRS-BBR/ILN1M ; PUT //SAP.PIBB.LN1M.DAILY(+1) ILN1M%ODD.%OMM..TXT
+# ============================================================================
+def sftp_upload_to_drr(local_path: Path, remote_name: str) -> None:
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(DRR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    # HOST_KEY pinning is not enabled (stored format unconfirmed) - same as EIWFRMCR.py
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    sftp = ssh.open_sftp()
+    try:
+        try:
+            sftp.chdir(DRR_REMOTE_DIR)
+        except IOError:
+            sys.exit(f"Aborting: Remote DRR folder '{DRR_REMOTE_DIR}' not found")
+        print(f"  SFTP upload: {local_path.name} -> {DRR_REMOTE_DIR}/{remote_name}")
+        sftp.put(str(local_path), remote_name)
+    finally:
+        sftp.close()
+        ssh.close()
+    print("  DRR upload complete.")
+
+
+print("\nUploading report to DRR via SFTP...")
+sftp_upload_to_drr(OUTPUT_FILE, REMOTE_FILE_NAME)
 
 print("\nEIIDLN1M complete.")
