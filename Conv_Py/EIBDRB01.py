@@ -33,8 +33,6 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
-
 # ============================================================================
 # PATH CONFIGURATION
 # ============================================================================
@@ -43,8 +41,8 @@ BASE_DIR        = Path ("/dwh")
 INPUT_DEPO_DIR  = BASE_DIR / "dp_fcy"
 INPUT_WALK_DIR  = BASE_DIR / "dwh_m" / "tempsource" / "walker"
 OUTPUT_PATH     = Path("/host_pq/mis")
-STORE_DIR       = OUTPUT_PATH / "parquet" / "EIBDRB01"
-OUTPUT_DIR      = OUTPUT_PATH / "output" / "deposit" / "report" / "EIBDRBDP"
+STORE_DIR       = OUTPUT_PATH / "parquet" / "EIBDRBDP"
+OUTPUT_DIR      = OUTPUT_PATH / "output" / "report" / "EIBDRBDP"
 
 OUTPUT_PATH.mkdir(parents=True, exist_ok=True)
 STORE_DIR.mkdir(parents=True, exist_ok=True)
@@ -62,6 +60,32 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # STORE_DIR.mkdir(parents=True, exist_ok=True)
 # OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# Control files
+CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+CTL_SFTP_INFO  = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
+
+# Temporary parquet conversion (deleted automatically after each read)
+CHUNK_ROWS = 500_000
+TEMP_DIR   = None              # None = system temp; set a path if the default is too small
+
+# SFTP target: DRR (OPER.PBB.PARMLIB(DRR#SFTP))
+SFTP_HOST_DESC      = "Data Report Repository (DRR)"
+SFTP_PORT           = 22
+SFTP_DIR_BANK_TOTAL = "WMTB-SA&S/DEP - SAS/BANK TOTAL"      # STEP01: cd "WMTB-SA&S/DEP - SAS/BANK TOTAL"
+
+# //*----------------------------------------------
+# //* FTP HOST DATASETS TO CRM DATAWAREHOUSE SERVER   (commented out in the original JCL)
+# //*----------------------------------------------
+# //*RUNSFTP  EXEC COZBATCH
+# //*CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(CSASSFTP)
+# //*cd TEXTFILE
+# //*cd RETAILBANK
+# //*PUT //SAP.PBB.EIBDRB01   EIBDRB01@%OMM.%OYY..TXT
+# //*PUT //SAP.PBB.EIBDRB2A   EIBDRB2A@%ODD.%OMM.%OYY..TXT
+# //*PUT //SAP.PBB.EIBDRB2B   EIBDRB2B@%ODD.%OMM.%OYY..TXT
+# //*EOB
+
 # ============================================================================
 # REPORT CONSTANTS
 # ============================================================================
@@ -76,21 +100,64 @@ CURRENCY_CODES = [
 CURRENCY_COLS = [15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180]
 
 # ============================================================================
-# STEP 1: REPORT DATE  (DATA REPTDATE; SET DEPO.REPTDATE;)
-# No reptdate.parquet exists — derive everything from REPTDATE.py.
+# CONTROL-FILE HELPERS (batch date, SFTP credentials)
+# ============================================================================
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def get_sftp_info(host_desc: str) -> dict:
+    """Read SFTP credentials for HOST_DESC from ctl_dwh_sftp_info."""
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ("SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"):
+        ctl[col] = ctl[col].fillna("").astype(str).str.strip()
+    hit = ctl.loc[ctl["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"user": row["SFTP_ID"], "password": row["SFTP_PW"], "host": row["HOST_IP"]}
+
+
+def sftp_put(local_path: Path, remote_dir: str) -> None:
+    """cd <remote_dir> then PUT local_path under the same file name (DRR, text file as-is)."""
+    info = get_sftp_info(SFTP_HOST_DESC)
+    transport = paramiko.Transport((info["host"], SFTP_PORT))
+    try:
+        transport.connect(username=info["user"], password=info["password"])
+        sftp = paramiko.SFTPClient.from_transport(transport)
+        try:
+            sftp.chdir(remote_dir)
+            sftp.put(str(local_path), local_path.name)
+        finally:
+            sftp.close()
+    finally:
+        transport.close()
+    print(f"  SFTP {local_path.name} -> {SFTP_HOST_DESC}:{remote_dir}/{local_path.name}")
+
+
+# ============================================================================
+# STEP 1: REPORT DATE  (SOURCE_SYSTEM_CD = DP from ctl_dwh_batch_dttm)
 # ============================================================================
 print("Step 1: Deriving report date...")
 
-reptdate_values = get_reptdate_values(year_format="%Y")
-REPTDATE = reptdate_values.reptdate            # date object
-REPTYEAR = reptdate_values.reptyear            # 4-digit year, e.g. "2026"
+REPTDATE = get_batch_date(BATCH_SOURCE)        # date object
+REPTYEAR = REPTDATE.strftime("%Y")             # 4-digit year, e.g. "2026"
 REPTYY   = REPTDATE.strftime("%y")             # 2-digit year, e.g. "26"
-REPTMON  = reptdate_values.reptmon             # zero-padded month
-REPTDAY  = reptdate_values.reptday             # zero-padded day
+REPTMON  = REPTDATE.strftime("%m")             # zero-padded month
+REPTDAY  = REPTDATE.strftime("%d")             # zero-padded day
 RDATE    = REPTDATE.strftime("%d/%m/%y")       # DDMMYY8. equivalent
 
 REPTYEAR_INT = REPTDATE.year
 REPTMON_INT  = REPTDATE.month
+
+# EIBDRB01@%OMM.%OYY..TXT
+OUTPUT_FILE = OUTPUT_DIR / f"EIBDRB01@{REPTMON}{REPTYY}.TXT"
 
 print(f"  Report date : {RDATE}")
 print(f"  Year/Mon/Day: {REPTYEAR}/{REPTMON}/{REPTDAY}")
@@ -121,70 +188,72 @@ print(f"  FCY (DEPO.FD)     : {FCY_FILE.name}")
 print(f"  WK  (WALK.WKDTL)  : {WK_FILE.name}")
 
 # ============================================================================
-# HELPER: CACHE STAMP / SAS -> PARQUET STREAMING CONVERSION
-# Mirrors the pattern established in EIBDLN1M.py.
+# HELPER: SAS -> TEMPORARY PARQUET (chunked), read via DuckDB, then deleted
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
+def sas_to_parquet(src: Path, dst: Path, tag: str, chunk_rows: int = CHUNK_ROWS) -> int:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk. Returns row count."""
+    print(f"  [{tag}] Converting {src.name} -> temporary parquet ...")
+    writer, schema, total = None, None, 0
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+            total += len(chunk)
+    finally:
+        if writer is not None:
+            writer.close()
+    print(f"  [{tag}] Done - {total:,} rows.")
+    return total
 
 
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str, chunk_rows: int = 500_000) -> None:
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    writer = None
-    schema = None
-    total = 0
-
-    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=chunk_rows)
-    for chunk in reader:
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
-
-        if schema is None:
-            schema = table.schema
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        else:
-            cast_arrays = []
-            for field in schema:
-                col = table.column(field.name)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: cannot cast '{field.name}' "
-                              f"from {col.type} to {field.type}: {e} - filling nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=schema)
-
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
-
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done - {total:,} rows cached.")
+def read_fcy_raw() -> pl.DataFrame:
+    """DEPO.FD: WHERE CURCODE NE 'MYR' AND CURBAL GE 0 (temp parquet, removed afterwards)."""
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+        tmp_parquet = Path(tmp) / "fcyfd.parquet"
+        if sas_to_parquet(FCY_FILE, tmp_parquet, "FCY") == 0:
+            return pl.DataFrame(schema={"CURCODE": pl.Utf8, "CURBAL": pl.Float64,
+                                        "OPENDT": pl.Float64, "CLOSEDT": pl.Float64,
+                                        "OPENIND": pl.Utf8})
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                SELECT
+                    CAST(CURCODE  AS VARCHAR) AS CURCODE,
+                    CAST(CURBAL   AS DOUBLE)  AS CURBAL,
+                    CAST(OPENDT   AS DOUBLE)  AS OPENDT,
+                    CAST(CLOSEDT  AS DOUBLE)  AS CLOSEDT,
+                    CAST(OPENIND  AS VARCHAR) AS OPENIND
+                FROM read_parquet('{tmp_parquet.as_posix()}')
+                WHERE TRIM(CURCODE) != 'MYR' AND CURBAL >= 0
+            """).pl()
+        finally:
+            con.close()
 
 
-# ============================================================================
-# STEP 3: CACHE SAS FILES TO PARQUET
-# ============================================================================
-print("\nStep 3: Caching SAS files to Parquet (if needed)...")
+def read_wk_raw() -> pl.DataFrame:
+    """WALK.WKDTL<yymmdd> (temp parquet, removed afterwards)."""
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+        tmp_parquet = Path(tmp) / "wkdtl.parquet"
+        if sas_to_parquet(WK_FILE, tmp_parquet, "WK") == 0:
+            return pl.DataFrame(schema={"CURR": pl.Utf8, "CURBAL": pl.Float64})
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                SELECT
+                    CAST(CURR   AS VARCHAR) AS CURR,
+                    CAST(CURBAL AS DOUBLE)  AS CURBAL
+                FROM read_parquet('{tmp_parquet.as_posix()}')
+            """).pl()
+        finally:
+            con.close()
 
-FCY_CACHE = CACHE_DIR / f"{FCY_FILE.stem}.parquet"
-WK_CACHE  = CACHE_DIR / f"{WK_FILE.stem}.parquet"
-
-if not _cache_is_fresh(FCY_FILE, FCY_CACHE):
-    sas_to_parquet(FCY_FILE, FCY_CACHE, "FCY")
-else:
-    print("  [FCY] Cache fresh - skipping conversion.")
-
-if not _cache_is_fresh(WK_FILE, WK_CACHE):
-    sas_to_parquet(WK_FILE, WK_CACHE, "WK")
-else:
-    print("  [WK ] Cache fresh - skipping conversion.")
 
 # ============================================================================
 # HELPER: packed-date decode
@@ -220,18 +289,7 @@ def _decode_packed_date(value) -> Optional[date]:
 # ============================================================================
 print("\nStep 4: Building FCY (FD) dataset...")
 
-con = duckdb.connect(database=":memory:")
-fcy_raw = con.execute(f"""
-    SELECT
-        CAST(CURCODE  AS VARCHAR) AS CURCODE,
-        CAST(CURBAL   AS DOUBLE)  AS CURBAL,
-        CAST(OPENDT   AS DOUBLE)  AS OPENDT,
-        CAST(CLOSEDT  AS DOUBLE)  AS CLOSEDT,
-        CAST(OPENIND  AS VARCHAR) AS OPENIND
-    FROM read_parquet('{FCY_CACHE}')
-    WHERE TRIM(CURCODE) != 'MYR' AND CURBAL >= 0
-""").pl()
-con.close()
+fcy_raw = read_fcy_raw()
 
 fcy = fcy_raw.with_columns([
     (pl.col("CURBAL") / 1000.0).alias("CURBAL"),
@@ -267,14 +325,7 @@ print(f"  FCY rows: {len(fcy):,}")
 # ============================================================================
 print("\nStep 5: Building WK (Walker) dataset...")
 
-con = duckdb.connect(database=":memory:")
-wk_raw = con.execute(f"""
-    SELECT
-        CAST(CURR   AS VARCHAR) AS CURR,
-        CAST(CURBAL AS DOUBLE)  AS CURBAL
-    FROM read_parquet('{WK_CACHE}')
-""").pl()
-con.close()
+wk_raw = read_wk_raw()
 
 wk = wk_raw.with_columns([
     (pl.col("CURBAL") / 1000.0 * -1).alias("CURBAL"),
@@ -362,7 +413,7 @@ print(f"  RBDP rows: {len(rbdp):,}")
 # ============================================================================
 print("\nStep 7: Updating monthly store (RB01DP)...")
 
-STORE_FILE = STORE_DIR / f"RB01DP{REPTMON}.parquet"         # Generated on 1st of the month (parquet file)
+STORE_FILE = STORE_DIR / f"rb01dp{REPTMON}{REPTYY}.parquet"         # Generated on 1st of the month (parquet file)
 
 if REPTDAY == "01":
     store_df = rbdp
@@ -391,8 +442,6 @@ gc.collect()
 # does not apply here.
 # ============================================================================
 print("\nStep 8: Generating report...")
-
-OUTPUT_FILE = OUTPUT_DIR / f"EIBDRB01_{REPTMON}.txt"
 
 
 def _comma(value, width: int, decimals: int = 0) -> str:
@@ -501,6 +550,10 @@ with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
 
 print(f"\n  Output written : {OUTPUT_FILE}")
 print(f"  Total lines    : {len(output_lines):,}")
+for line in output_lines:
+    print("".join(line).rstrip())
+
+sftp_put(OUTPUT_FILE, SFTP_DIR_BANK_TOTAL)
 
 del store_df
 gc.collect()
