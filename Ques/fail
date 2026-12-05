@@ -1,57 +1,216 @@
-# (input tag, exclude ENTITY_CD = 'PIBB' while converting)
-CONVERSIONS = [
-    ("LOAN",     True),
-    ("MAIN_FD",  False),   # carries ENTITY_CD + ACCTNO; used only to filter FD
-    ("FD",       False),   # no ENTITY_CD column; filtered through MAIN_FD by ACCTNO
-    ("SAVING",   True),
-    ("CURRENT",  True),
-    ("CISDP_SA", False),   # CISBEXT part 1 (savings/current) -- combined with CISDP_FD
-    ("CISDP_FD", False),   # CISBEXT part 2 (fixed deposit)   -- combined with CISDP_SA
-    ("LNCOMM",   True),
-    ("K1TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
-    ("K3TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
-]
+# ============================================================================
+# STEP 5: BUILD SASC  (current-period loan summary, one row per BRANCH+ACCTNO)
+# ACCTYPE does not exist in the parquet file, so it is derived from ACCTNO:
+#   ACCTYPE='OD'  <=>  ACCTNO between 3000000000 and 3999999999
+#   ACCTYPE='LN'  <=>  ACCTNO outside that range (dataset contains only OD + LN)
+# CATG rules (same order as the SAS program; WHEN order must not be changed):
+#   OD : 3-series ACCTNO, PRODUCT not in (107,173)  (107/173 = SAS DELETE)
+#   RC : PRODUCT in (302,350,364,365,506,902,903,910,925,951)
+#   HP : PRODUCT in (128,130,131,132,380,381,700,705,720,725)
+#   TL : any other non-3-series ACCTNO
+#   NULL (excluded by WHERE CATG IS NOT NULL) : 3-series ACCTNO with PRODUCT 107/173
+# ============================================================================
 
 
 
 
-# ============================================================
-# CISDP: COMBINE cisr1sa + cisr1fd INTO ONE CISBEXT DATASET
-# ============================================================
-def build_cisdp_parquet(cisdp_sa_parquet: Path, cisdp_fd_parquet: Path,
-                        out_parquet: Path) -> None:
-    """SAP.PBB.CRM.CISBEXT (CISDP) is supplied as two files: cisr1sa and cisr1fd.
-    Stack them (UNION ALL) into one Parquet holding ACCTNO and CUSTNO, the only
-    columns DALWPBBD reads from CISDP."""
-    con = duckdb.connect(database=":memory:")
-    try:
-        con.execute(f"""
-            COPY (
-                SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
-                       CAST(CUSTNO AS VARCHAR) AS CUSTNO
-                FROM read_parquet('{cisdp_sa_parquet.as_posix()}')
-                UNION ALL
-                SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
-                       CAST(CUSTNO AS VARCHAR) AS CUSTNO
-                FROM read_parquet('{cisdp_fd_parquet.as_posix()}')
-            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
-        """)
-    finally:
-        con.close()
+def build_sasc() -> pl.DataFrame:
+    with temp_parquet(loan_path, "LOAN") as loan_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH categorised AS (
+                    SELECT
+                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                        CAST(BRANCH   AS INTEGER) AS BRANCH,
+                        'C'                       AS TDI,
+                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
+                        CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
+                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
+                        CASE
+                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
+                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
+                                                                            THEN 'OD'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
+                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
+                                                                            THEN 'TL'
+                            ELSE NULL
+                        END AS CATG
+                    FROM read_parquet('{loan_pq.as_posix()}')
+                )
+                SELECT
+                    ACCTNO, BRANCH, 'C' AS TDI,
+                    MAX(APPRLIMT)   AS APPRLIMT,
+                    MAX(APPRLIM2)   AS APPRLIM2,
+                    ANY_VALUE(CATG) AS CATG,
+                    SUM(BALANCE)    AS ACCBAL,
+                    SUM(APPRLIMT)   AS LIMTBAL
+                FROM categorised
+                WHERE CATG IS NOT NULL
+                GROUP BY ACCTNO, BRANCH
+            """).pl()
+        finally:
+            con.close()
 
 
 
 
-            fd_pbb = tmp_dir / "fd_pbb.parquet"
-            build_pbb_fd_parquet(parquet["MAIN_FD"], parquet["FD"], fd_pbb)
+def build_sasp() -> pl.DataFrame:
+    with temp_parquet(loanx_path, "LOANX") as loanx_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH categorised AS (
+                    SELECT
+                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                        CAST(BRANCH   AS INTEGER) AS BRANCH,
+                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
+                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
+                        CASE
+                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
+                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
+                                                                            THEN 'OD'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
+                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
+                                                                            THEN 'TL'
+                            ELSE NULL
+                        END AS CATG
+                    FROM read_parquet('{loanx_pq.as_posix()}')
+                ),
+                grouped AS (
+                    SELECT ACCTNO, BRANCH, 'P' AS TDI,
+                           ANY_VALUE(CATG)              AS CATG,
+                           SUM(BALANCE)                 AS PACCBAL,
+                           COALESCE(SUM(APPRLIMT), 0)   AS GRPLIM
+                    FROM categorised
+                    WHERE CATG IS NOT NULL
+                    GROUP BY ACCTNO, BRANCH
+                )
+                SELECT ACCTNO, BRANCH, TDI, CATG, PACCBAL,
+                       SUM(GRPLIM) OVER (
+                           ORDER BY BRANCH, ACCTNO
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) AS PLIMBAL
+                FROM grouped
+            """).pl()
+        finally:
+            con.close()
 
-            # CISDP (SAP.PBB.CRM.CISBEXT) = cisr1sa + cisr1fd combined
-            cisdp_all = tmp_dir / "cisdp.parquet"
-            build_cisdp_parquet(parquet["CISDP_SA"], parquet["CISDP_FD"], cisdp_all)
 
-            # %INC PGM(DALWPBBD);
-            bnm_savg, bnm_curn, _bnm_dept = DALWPBBD.build_savg_curn_dept(
-                saving_cache=parquet["SAVING"],
-                current_cache=parquet["CURRENT"],
-                cisdp_cache=cisdp_all,
-            )
+
+
+===================== EIIDLN1M
+
+# ============================================================================
+# STEP 5: BUILD SASC  (current-period loan summary, one row per BRANCH+ACCTNO)
+# ACCTYPE does not exist in the parquet file, so it is derived from ACCTNO:
+#   ACCTYPE='OD'  <=>  ACCTNO between 3000000000 and 3999999999
+#   ACCTYPE='LN'  <=>  ACCTNO outside that range (dataset contains only OD + LN)
+# CATG rules (same order as the SAS program; WHEN order must not be changed):
+#   OD : 3-series ACCTNO, PRODUCT not in (107,173)  (107/173 = SAS DELETE)
+#   RC : PRODUCT in (302,350,364,365,506,902,903,910,925,951)
+#   HP : PRODUCT in (128,130,131,132,380,381,700,705,720,725)
+#   TL : any other non-3-series ACCTNO
+#   NULL (excluded by WHERE CATG IS NOT NULL) : 3-series ACCTNO with PRODUCT 107/173
+# ============================================================================
+
+
+
+
+def build_sasc() -> pl.DataFrame:
+    with temp_parquet(loan_path, "LOAN") as loan_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH categorised AS (
+                    SELECT
+                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                        CAST(BRANCH   AS INTEGER) AS BRANCH,
+                        'C'                       AS TDI,
+                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
+                        CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
+                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
+                        CASE
+                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
+                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
+                                                                            THEN 'OD'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
+                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
+                                                                            THEN 'TL'
+                            ELSE NULL
+                        END AS CATG
+                    FROM read_parquet('{loan_pq.as_posix()}')
+                )
+                SELECT
+                    ACCTNO, BRANCH, 'C' AS TDI,
+                    MAX(APPRLIMT)   AS APPRLIMT,
+                    MAX(APPRLIM2)   AS APPRLIM2,
+                    ANY_VALUE(CATG) AS CATG,
+                    SUM(BALANCE)    AS ACCBAL,
+                    SUM(APPRLIMT)   AS LIMTBAL
+                FROM categorised
+                WHERE CATG IS NOT NULL
+                GROUP BY ACCTNO, BRANCH
+            """).pl()
+        finally:
+            con.close()
+
+
+
+
+def build_sasp() -> pl.DataFrame:
+    with temp_parquet(loanx_path, "LOANX") as loanx_pq:
+        con = duckdb.connect(database=":memory:")
+        try:
+            return con.execute(f"""
+                WITH categorised AS (
+                    SELECT
+                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                        CAST(BRANCH   AS INTEGER) AS BRANCH,
+                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
+                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
+                        CASE
+                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
+                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
+                                                                            THEN 'OD'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
+                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
+                                                                            THEN 'TL'
+                            ELSE NULL
+                        END AS CATG
+                    FROM read_parquet('{loanx_pq.as_posix()}')
+                ),
+                grouped AS (
+                    SELECT ACCTNO, BRANCH, 'P' AS TDI,
+                           ANY_VALUE(CATG)              AS CATG,
+                           SUM(BALANCE)                 AS PACCBAL,
+                           COALESCE(SUM(APPRLIMT), 0)   AS GRPLIM
+                    FROM categorised
+                    WHERE CATG IS NOT NULL
+                    GROUP BY ACCTNO, BRANCH
+                )
+                SELECT ACCTNO, BRANCH, TDI, CATG, PACCBAL,
+                       SUM(GRPLIM) OVER (
+                           ORDER BY BRANCH, ACCTNO
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) AS PLIMBAL
+                FROM grouped
+            """).pl()
+        finally:
+            con.close()
+
+
+
+
