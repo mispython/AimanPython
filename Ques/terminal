@@ -1,65 +1,52 @@
-import pandas as pd
-import saspy
-
-# 1. Read the Parquet file into a pandas DataFrame
-df = pd.read_parquet("path/to/your_data.parquet")
-
-# 2. Start a SAS session (ensure your sascfg_personal.py is configured)
-sas = saspy.SASsession()
-
-# 3. Assign a permanent SAS library pointing to your desired output folder
-# Note: This path must be accessible by the SAS server/environment
-sas.saslib(libref="outlib", path="/path/to/output/folder")
-
-# 4. Convert the DataFrame directly into a permanent .sas7bdat dataset
-# This creates 'my_dataset.sas7bdat' in '/path/to/output/folder'
-sas_data = sas.df2sd(df, table="my_dataset", libref="outlib")
-
-# 5. Close the SAS session
-sas.endsas()
+Step 4: Building FCY (FD) dataset...
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIBDRBDP.py", line 74, in <module>
+    import EIBDRB01  # noqa: F401,E402
+  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 292, in <module>
+    fcy_raw = read_fcy_raw()
+  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 218, in read_fcy_raw
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+NameError: name 'tempfile' is not defined
 
 
 
 
 
-from pathlib import Path
-import polars as pl
-from polars_readstat import scan_readstat
+69	    print(f"[EIBDPTER] Reading {FCY_PATH} + {FD_PATH} ...")
+[EIBDPTER] Reading /dwh/dp_fcy/fcy261112.sas7bdat + /sas/deposit/dwh/integration/intg_dp_acct_fd_d12.sas7bdat ...
+70	    fd_df = read_fd()
+71	    if not FD_PATH.exists():
+72	        raise FileNotFoundError(f"Account dataset not found: {FD_PATH}")
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIBDPTER.py", line 847, in <module>
+    main()
+  File "/sas/pythonITD/mis/Job/EIBDPTER.py", line 809, in main
+    fd_df = read_fd()
+  File "/sas/pythonITD/mis/Job/EIBDPTER.py", line 244, in read_fd
+    raise FileNotFoundError(f"Account dataset not found: {FD_PATH}")
+FileNotFoundError: Account dataset not found: /sas/deposit/dwh/integration/intg_dp_acct_fd_d12.sas7bdat
 
-# ==========================================
-# 1. SET YOUR FILE PATHS HERE
-# ==========================================
-# Windows example: Path(r"C:\Users\YourName\Documents\data.sas7bdat")
-# Mac/Linux example: Path("/Users/yourname/Documents/data.sas7bdat")
 
-INPUT_SAS_FILE = Path(r"C:\path\to\your\input_file.sas7bdat")
-OUTPUT_PARQUET_FILE = Path(r"C:\path\to\your\output_file.parquet")
 
-# ==========================================
-# 2. CONVERSION LOGIC
-# ==========================================
-def convert_sas_to_parquet(sas_path: Path, parquet_path: Path) -> None:
-    # Check if the input file exists
-    if not sas_path.exists():
-        raise FileNotFoundError(f"Input file not found: {sas_path}")
 
-    # Create the output folder automatically if it doesn't exist yet
-    parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"Reading: {sas_path}")
-    
-    # Stream the SAS file directly into Parquet (fast & low memory usage)
-    scan_readstat(str(sas_path)).sink_parquet(str(parquet_path))
-    
-    print(f"Saved:   {parquet_path}")
+Program start : 2026/12/01 08:10:44
 
-    # Quick verification check
-    df_check = pl.scan_parquet(str(parquet_path))
-    row_count = df_check.select(pl.len()).collect().item()
-    col_names = df_check.collect_schema().names()
-    
-    print(f"\nSuccess! Converted {row_count:,} rows and {len(col_names)} columns.")
-    print(f"Columns: {col_names[:10]}{'...' if len(col_names) > 10 else ''}")
-
-if __name__ == "__main__":
-    convert_sas_to_parquet(INPUT_SAS_FILE, OUTPUT_PARQUET_FILE)
+1	"""
+2	from __future__ import annotations
+3	import gc
+4	import tempfile
+5	from pathlib import Path
+6	from datetime import date
+7	import duckdb
+8	import pandas as pd
+9	import paramiko
+10	import polars as pl
+11	import pyarrow as pa
+12	import pyarrow.parquet as pq
+13	def get_batch_date(source_system_cd: str) -> date:
+14	RDATE: date = get_batch_date(BATCH_SOURCE)      # actual report date (used for filtering)
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIMISR01.py", line 55, in <module>
+    RDATE: date = get_batch_date(BATCH_SOURCE)      # actual report date (used for filtering)
+NameError: name 'BATCH_SOURCE' is not defined
