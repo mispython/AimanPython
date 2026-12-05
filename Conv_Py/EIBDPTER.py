@@ -11,7 +11,7 @@ Original Input:
         enrh_dp_fd_cert_d{REPDD}.sas7bdat
     
 Used Input: 1. /dwh/dp_fcy/fcy{REPYMD}.sas7bdat
-            2. /sas/deposit/dwh/integration/intg_dp_acct_current_d{REPDD}.sas7bdat
+            2. /sas/deposit/dwh/integration/intg_dp_acct_fd_d{REPDD}.sas7bdat
                 NAME column are taken from here, merge with same ACCTNO from fcy{REPYMD}.sas7bdat
 
 Output:
@@ -130,26 +130,26 @@ REPYMD = REPTDATE.strftime("%y%m%d")         # date token in input filename
 # ============================================================
 # PATH CONFIGURATION
 # ============================================================
-# # Production Path
-# INPUT_DIR  = Path("/dwh/dp_fcy")
-# FCY_PATH   = INPUT_DIR / f"fcy{REPYMD}.sas7bdat"
-
-# # For NAME column, merge with FCY_PATH using ACCTNO
-# FD_PATH    = Path("/sas/deposit/dwh/integration") / f"intg_dp_acct_current_d{REPDD}.sas7bdat"
-
-# OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBDPTER")
-# OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-# Testing Path
-BASE_DIR   = Path("/stgsrcsys/host/uat/AII")
-INPUT_DIR  = BASE_DIR / "EIBDPTER"
+# Production Path
+INPUT_DIR  = Path("/dwh/dp_fcy")
 FCY_PATH   = INPUT_DIR / f"fcy{REPYMD}.sas7bdat"
-FD_PATH    = INPUT_DIR / f"intg_dp_acct_current_d{REPDD}.sas7bdat"
-OUTPUT_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS") / "output" / "EIBDPTER" / "test"
+
+# For NAME column, merge with FCY_PATH using ACCTNO
+FD_PATH    = Path("/sas/deposit/dwh/integration") / f"intg_dp_acct_fd_d{REPDD}.sas7bdat"
+
+OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBDPTER")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-OUTPUT_FDTEXT = OUTPUT_DIR / "FCYFD_REP1.txt"   # SAP.PBB.FCYFD.REP1.TEXT
-OUTPUT_FDDETL = OUTPUT_DIR / "FCYFD_REP2.txt"   # SAP.PBB.FCYFD.REP2.TEXT
+# # Testing Path
+# BASE_DIR   = Path("/stgsrcsys/host/uat/AII")
+# INPUT_DIR  = BASE_DIR / "EIBDPTER"
+# FCY_PATH   = INPUT_DIR / f"fcy{REPYMD}.sas7bdat"
+# FD_PATH    = INPUT_DIR / f"intg_dp_acct_fd_d{REPDD}.sas7bdat"
+# OUTPUT_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS") / "output" / "EIBDPTER" / "test"
+# OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+OUTPUT_FDTEXT = OUTPUT_DIR / f"FCYFD_REP1_{REPYMD}.txt"   # SAP.PBB.FCYFD.REP1.TEXT
+OUTPUT_FDDETL = OUTPUT_DIR / f"FCYFD_REP2_{REPYMD}.txt"   # SAP.PBB.FCYFD.REP2.TEXT
 
 # ------------------------------------------------------------
 # SFTP TO DATA REPORT REPOSITORY (DRR)  - from ask.py (FTPFDFCY)
@@ -827,16 +827,6 @@ def main() -> None:
 
     # --- Build CUST detail dataset -------------------------------------
     cust = build_cust(fd_df)
-
-    # DEBUG: Check customers with missing NAME
-    missing_name = cust[
-        cust["NAME"].isna() |
-        cust["NAME"].astype(str).str.strip().eq("")
-    ]
-
-    print(f"[DEBUG] FDDETL records with blank NAME: {len(missing_name)}")
-    print(missing_name[["ACCTNO", "CURCODE", "CURBAL"]].head(20).to_string(index=False))
-    # DEBUG ENDED
 
     print(f"[EIBDPTER] Customers with FCY balance > 1M: {len(cust)}")
 
