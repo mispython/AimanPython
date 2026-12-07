@@ -1,215 +1,60 @@
-# ============================================================================
-# STEP 5: BUILD SASC  (current-period loan summary, one row per BRANCH+ACCTNO)
-# ACCTYPE does not exist in the parquet file, so it is derived from ACCTNO:
-#   ACCTYPE='OD'  <=>  ACCTNO between 3000000000 and 3999999999
-#   ACCTYPE='LN'  <=>  ACCTNO outside that range (dataset contains only OD + LN)
-# CATG rules (same order as the SAS program; WHEN order must not be changed):
-#   OD : 3-series ACCTNO, PRODUCT not in (107,173)  (107/173 = SAS DELETE)
-#   RC : PRODUCT in (302,350,364,365,506,902,903,910,925,951)
-#   HP : PRODUCT in (128,130,131,132,380,381,700,705,720,725)
-#   TL : any other non-3-series ACCTNO
-#   NULL (excluded by WHERE CATG IS NOT NULL) : 3-series ACCTNO with PRODUCT 107/173
-# ============================================================================
+import gc
+import sys
+import tempfile
 
 
 
 
-def build_sasc() -> pl.DataFrame:
-    with temp_parquet(loan_path, "LOAN") as loan_pq:
-        con = duckdb.connect(database=":memory:")
-        try:
-            return con.execute(f"""
-                WITH categorised AS (
-                    SELECT
-                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                        CAST(BRANCH   AS INTEGER) AS BRANCH,
-                        'C'                       AS TDI,
-                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
-                        CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
-                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
-                        CASE
-                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
-                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
-                                                                            THEN 'OD'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
-                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
-                                                                            THEN 'TL'
-                            ELSE NULL
-                        END AS CATG
-                    FROM read_parquet('{loan_pq.as_posix()}')
-                )
-                SELECT
-                    ACCTNO, BRANCH, 'C' AS TDI,
-                    MAX(APPRLIMT)   AS APPRLIMT,
-                    MAX(APPRLIM2)   AS APPRLIM2,
-                    ANY_VALUE(CATG) AS CATG,
-                    SUM(BALANCE)    AS ACCBAL,
-                    SUM(APPRLIMT)   AS LIMTBAL
-                FROM categorised
-                WHERE CATG IS NOT NULL
-                GROUP BY ACCTNO, BRANCH
-            """).pl()
-        finally:
-            con.close()
+PROGRAM_NAME   = "EIIWKAPE"
+PROGRAM_NAME   = "EIBWKAPE"
+# ----------------------------------------------------------------------------
+# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
+#   ONLY(003) DAY(DAY) MONTH(JANUARY APRIL JULY OCTOBER)
+#   ONLY(004) DAY(DAY) MONTH(JUNE)
+#   ONLY(011) DAY(DAY) MONTH            -> every month
+#   ONLY(018) DAY(DAY) MONTH            -> every month
+#   ONLY(025) DAY(DAY) MONTH(NOVEMBER)
+# Key = day of month, value = set of months (1-12) the program may run.
+# ----------------------------------------------------------------------------
+ALL_MONTHS = set(range(1, 13))
+RUN_SCHEDULE = {
+    3:  {1, 4, 7, 10},
+    4:  {6},
+    11: ALL_MONTHS,
+    18: ALL_MONTHS,
+    25: {11},
+}
 
 
 
-
-def build_sasp() -> pl.DataFrame:
-    with temp_parquet(loanx_path, "LOANX") as loanx_pq:
-        con = duckdb.connect(database=":memory:")
-        try:
-            return con.execute(f"""
-                WITH categorised AS (
-                    SELECT
-                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                        CAST(BRANCH   AS INTEGER) AS BRANCH,
-                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
-                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
-                        CASE
-                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
-                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
-                                                                            THEN 'OD'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
-                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
-                                                                            THEN 'TL'
-                            ELSE NULL
-                        END AS CATG
-                    FROM read_parquet('{loanx_pq.as_posix()}')
-                ),
-                grouped AS (
-                    SELECT ACCTNO, BRANCH, 'P' AS TDI,
-                           ANY_VALUE(CATG)              AS CATG,
-                           SUM(BALANCE)                 AS PACCBAL,
-                           COALESCE(SUM(APPRLIMT), 0)   AS GRPLIM
-                    FROM categorised
-                    WHERE CATG IS NOT NULL
-                    GROUP BY ACCTNO, BRANCH
-                )
-                SELECT ACCTNO, BRANCH, TDI, CATG, PACCBAL,
-                       SUM(GRPLIM) OVER (
-                           ORDER BY BRANCH, ACCTNO
-                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                       ) AS PLIMBAL
-                FROM grouped
-            """).pl()
-        finally:
-            con.close()
-
-
-
-
-===================== EIIDLN1M
 
 # ============================================================================
-# STEP 5: BUILD SASC  (current-period loan summary, one row per BRANCH+ACCTNO)
-# ACCTYPE does not exist in the parquet file, so it is derived from ACCTNO:
-#   ACCTYPE='OD'  <=>  ACCTNO between 3000000000 and 3999999999
-#   ACCTYPE='LN'  <=>  ACCTNO outside that range (dataset contains only OD + LN)
-# CATG rules (same order as the SAS program; WHEN order must not be changed):
-#   OD : 3-series ACCTNO, PRODUCT not in (107,173)  (107/173 = SAS DELETE)
-#   RC : PRODUCT in (302,350,364,365,506,902,903,910,925,951)
-#   HP : PRODUCT in (128,130,131,132,380,381,700,705,720,725)
-#   TL : any other non-3-series ACCTNO
-#   NULL (excluded by WHERE CATG IS NOT NULL) : 3-series ACCTNO with PRODUCT 107/173
+# HELPER: SCHEDULE CHECK (report-date driven)
 # ============================================================================
+def is_scheduled_run(report_date: date) -> bool:
+    """True when report_date's day-of-month / month is in RUN_SCHEDULE."""
+    months = RUN_SCHEDULE.get(report_date.day)
+    return months is not None and report_date.month in months
 
 
 
 
-def build_sasc() -> pl.DataFrame:
-    with temp_parquet(loan_path, "LOAN") as loan_pq:
-        con = duckdb.connect(database=":memory:")
-        try:
-            return con.execute(f"""
-                WITH categorised AS (
-                    SELECT
-                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                        CAST(BRANCH   AS INTEGER) AS BRANCH,
-                        'C'                       AS TDI,
-                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
-                        CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
-                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
-                        CASE
-                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
-                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
-                                                                            THEN 'OD'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
-                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
-                                                                            THEN 'TL'
-                            ELSE NULL
-                        END AS CATG
-                    FROM read_parquet('{loan_pq.as_posix()}')
-                )
-                SELECT
-                    ACCTNO, BRANCH, 'C' AS TDI,
-                    MAX(APPRLIMT)   AS APPRLIMT,
-                    MAX(APPRLIM2)   AS APPRLIM2,
-                    ANY_VALUE(CATG) AS CATG,
-                    SUM(BALANCE)    AS ACCBAL,
-                    SUM(APPRLIMT)   AS LIMTBAL
-                FROM categorised
-                WHERE CATG IS NOT NULL
-                GROUP BY ACCTNO, BRANCH
-            """).pl()
-        finally:
-            con.close()
+REPTDATE = get_batch_date(BATCH_SOURCE)
+
+if not is_scheduled_run(REPTDATE):
+    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    _TMP.cleanup()
+    sys.exit(0)
+
+REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  (01, 16, 23, 30)
+SDESC   = "PUBLIC ISLAMIC BANK BERHAD"
 
 
 
 
-def build_sasp() -> pl.DataFrame:
-    with temp_parquet(loanx_path, "LOANX") as loanx_pq:
-        con = duckdb.connect(database=":memory:")
-        try:
-            return con.execute(f"""
-                WITH categorised AS (
-                    SELECT
-                        CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                        CAST(BRANCH   AS INTEGER) AS BRANCH,
-                        CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
-                        CAST(BALANCE  AS DOUBLE)  AS BALANCE,
-                        CASE
-                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
-                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
-                                                                            THEN 'OD'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
-                            WHEN CAST(PRODUCT AS INTEGER) IN
-                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
-                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
-                                                                            THEN 'TL'
-                            ELSE NULL
-                        END AS CATG
-                    FROM read_parquet('{loanx_pq.as_posix()}')
-                ),
-                grouped AS (
-                    SELECT ACCTNO, BRANCH, 'P' AS TDI,
-                           ANY_VALUE(CATG)              AS CATG,
-                           SUM(BALANCE)                 AS PACCBAL,
-                           COALESCE(SUM(APPRLIMT), 0)   AS GRPLIM
-                    FROM categorised
-                    WHERE CATG IS NOT NULL
-                    GROUP BY ACCTNO, BRANCH
-                )
-                SELECT ACCTNO, BRANCH, TDI, CATG, PACCBAL,
-                       SUM(GRPLIM) OVER (
-                           ORDER BY BRANCH, ACCTNO
-                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                       ) AS PLIMBAL
-                FROM grouped
-            """).pl()
-        finally:
-            con.close()
+REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  (01, 16, 23, 30)
+SDESC   = "PUBLIC BANK BERHAD"
 
 
 
