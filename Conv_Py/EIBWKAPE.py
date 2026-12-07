@@ -71,64 +71,75 @@ NOT REFERENCED BY THIS PROGRAM (vs. EIIWKAPE/PIBELQ)
 """
 
 import gc
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
 from PBBELQ import prtel, prteli
 
 # NOTE: %INC PGM stated in JCL, but PBB.PROGRAM library holds SAS source
 # code (compiled macros), not data - it has no python equivalent to import.
 
 # ============================================================================
+# CONTROL FILE CONFIGURATION
+# ============================================================================
+CTL_DIR        = Path("/sasdata/dwh/control")
+CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"   # all dates
+CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"    # all SFTP info
+BATCH_SOURCE   = "SAS"                                      # SOURCE_SYSTEM_CD used for report date
+
+# ============================================================================
 # PATH CONFIGURATION (each physical input kept independent)
 # ============================================================================
 # --- Production Path ---
-BASE_DIR            = Path("/dwh - KENA KONFEMKAN DULU KAT MANA")
-INPUT_BNMK_REP2_DIR = BASE_DIR / "EIB" / "BNMK"                  # bnmk_rep2
-INPUT_BNMK_REP4_DIR = BASE_DIR / "EIB" / "BNMK"                  # bnmk_rep4
-INPUT_BNM_ELW_DIR   = BASE_DIR / "EII" / "BNM"                   # bnm_elw
+BASE_DIR            = Path("/exdwh/host")
+INPUT_BNMK_REP2_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_rep2
+INPUT_BNMK_REP4_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_rep4
+INPUT_BNMK_TBL1_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_tbl1  (used by PBBELQ)
+INPUT_BNMK_DCI_DIR  = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_dci   (used by PBBELQ) - By MAA
+INPUT_ELG_GOLD_DIR  = BASE_DIR / "gold/sasdata"                 # elg_gold   (used by PBBELQ)
 
-rep2_sas = INPUT_BNMK_REP2_DIR / f"rep2{REPTMON}{WK}.sas7bdat"
-rep4_sas = INPUT_BNMK_REP4_DIR / f"rep4{REPTMON}{WK}.sas7bdat"
-elw_wk_sas = INPUT_BNM_ELW_DIR / f"elw{REPTMON}{WK}.sas7bdat"
+BNM_ELW_PATH        = Path("/host_pq/mis/input/year")
+# INPUT_BNM_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"      # bnm_elw
 
 OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIBWKAPE")
 OUTPUT_NSRS_DIR = OUTPUT_DIR / "nsrs"
-for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
 
 # # --- Testing Path ---
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
 # STG_DIR  = Path("/stgsrcsys/host/uat/AII/KAPE")
 # INPUT_BNMK_REP2_DIR = STG_DIR / "EIB/BNMK" / "rep2081.sas7bdat"
 # INPUT_BNMK_REP4_DIR = STG_DIR / "EIB/BNMK" / "rep4081.sas7bdat"
+# INPUT_BNMK_TBL1_DIR = STG_DIR / "EIB" / "BNMK" / "tbl1081.sas7bdat"
+# INPUT_BNMK_DCI_DIR  = STG_DIR / "EIB" / "BNMK" / "dci081.sas7bdat"
 # INPUT_BNM_ELW_DIR   = STG_DIR / "EII/BNMB" / "elw081.sas7bdat"
-
-# rep2_sas = INPUT_BNMK_REP2_DIR
-# rep4_sas = INPUT_BNMK_REP4_DIR
-# elw_wk_sas = INPUT_BNM_ELW_DIR
-
-# rep4_cache = _load_cached(rep4_sas, "BNMK_REP4")
-# rep2_cache = _load_cached(rep2_sas, "BNMK_REP2")
-# elw_wk_cache = _load_cached(elw_wk_sas, "BNM_ELW_WK")
+# INPUT_ELG_GOLD_DIR  = STG_DIR / "EIB" / "ELG"  / "gold081.sas7bdat"
 
 # OUTPUT_DIR      = BASE_DIR / "output" / "EIBWKAPE"
 # OUTPUT_NSRS_DIR = BASE_DIR / "output" / "EIBWKAPE" / "nsrs"
 
-# # Parquet cache directory — shared with PBBELQ.py (same BNMK REP2 /
-# # BNMK REP4 datasets are read/reused by both, so caching once here
-# # avoids a duplicate conversion when PBBELQ.py runs in-process)
-# CACHE_DIR = BASE_DIR / "input" / "cache" / "EIBWKAPE"
+# # Output file names (no date: the JCL names carry none)
+# OUTPUT_FILE      = OUTPUT_DIR / "EIBWKAPD.txt"
+# OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / "EIBWKAPD.txt"
 
-# for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR, CACHE_DIR):
-#     _d.mkdir(parents=True, exist_ok=True)
+# Temporary parquet area (deleted when the program ends; None = system temp)
+TEMP_DIR = None
+
+for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+# ============================================================================
+# SFTP CONFIGURATION (credentials come from ctl_dwh_sftp_info.sas7bdat)
+# ============================================================================
+SFTP_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in the control file
+SFTP_REMOTE_DIR = "FD-BNM REPORTING/PBB/BNM RPTG"
 
 # ============================================================================
 # GLOBAL CONFIGURATION
@@ -136,89 +147,117 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
 CHUNK_ROWS = 500_000
 PAGE_SIZE = 60
 
-# ============================================================================
-# SFTP CONFIGURATION
-# ============================================================================
-# RUNSFTP step uploads the report to "FD-BNM REPORTING/PBB/BNM RPTG" on the
-# Data Report Repository (DRR) host. Following project convention, paramiko
-# is used with credentials resolved via EDW_TRANSFORMATION.get_sftp_info().
-# HOST_DESC key for the DRR host is not confirmed against
-# ctl_dwh_sftp_info.sas7bdat yet, so the actual transfer call is left as a
-# documented placeholder below (see Step 14).
-# from EDW_TRANSFORMATION import get_sftp_info
-SFTP_REMOTE_DIR = "FD-BNM REPORTING/PBB/BNM RPTG"
+_TMP    = tempfile.TemporaryDirectory(prefix="EIBWKAPE_", dir=TEMP_DIR)
+TMP_DIR = Path(_TMP.name)
 
 # ============================================================================
-# HELPER: CACHE STAMP + STREAM .sas7bdat -> PARQUET
-# (identical pattern to EIBDLN1M.py: freshness check via mtime, PyArrow
-# ParquetWriter with schema locked on first chunk)
+# HELPER: BATCH DATE FROM CONTROL FILE
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
 
 
-def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
+# ============================================================================
+# HELPER: SFTP INFO FROM CONTROL FILE + UPLOAD
+# ============================================================================
+def get_sftp_info(host_desc: str) -> dict:
+    """Read SFTP_ID / SFTP_PW / HOST_IP for the given HOST_DESC from the control file."""
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ("SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"):
+        ctl[col] = ctl[col].fillna("").astype(str).str.strip()
+    hit = ctl.loc[ctl["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"user": row["SFTP_ID"], "password": row["SFTP_PW"], "host": row["HOST_IP"]}
 
-    # Read the whole SAS file into a pandas DataFrame
+
+def sftp_put(host_desc: str, remote_dir: str, local_path: Path,
+             remote_name: str, port: int = 22) -> None:
+    """Upload local_path to remote_dir/remote_name on the host identified by host_desc."""
+    info = get_sftp_info(host_desc)
+    transport = paramiko.Transport((info["host"], port))
     try:
-        df = pd.read_sas(sas_path, encoding="latin1")
-    except Exception as e:
-        raise RuntimeError(f"Failed to read SAS file {sas_path}: {e}")
-
-    # Convert to PyArrow Table (this preserves the schema even if df is empty)
-    table = pa.Table.from_pandas(df, preserve_index=False)
-
-    # Write to Parquet
-    writer = pq.ParquetWriter(cache_path, table.schema, compression="snappy")
-    writer.write_table(table)
-    writer.close()
-
-    print(f"  [{tag}] Done — {len(df):,} rows cached.")
-
-
-def _load_cached(sas_path: Path, tag: str) -> Path:
-    """Resolve <parent>_<stem>.parquet cache under CACHE_DIR, converting if stale."""
-    # Include directory name to avoid collisions (e.g., bnm_elw081.parquet vs bnmb_elw081.parquet)
-    cache_name = f"{sas_path.parent.name}_{sas_path.stem}.parquet"
-    cache_path = CACHE_DIR / cache_name
-    if _cache_is_fresh(sas_path, cache_path):
-        print(f"  [{tag}] Cache fresh — skipping conversion.")
-    else:
-        _sas_to_parquet(sas_path, cache_path, tag)
-    return cache_path
+        transport.connect(username=info["user"], password=info["password"])
+        sftp = paramiko.SFTPClient.from_transport(transport)
+        try:
+            sftp.chdir(remote_dir)
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
+    finally:
+        transport.close()
 
 
 # ============================================================================
-# STEP 1: REPORT DATE  (LOAN.REPTDATE equivalent — no physical file, see
-# module docstring "NON-FILE / DERIVED INPUTS")
+# HELPER: STREAM .sas7bdat -> TEMPORARY PARQUET (schema locked on first chunk)
+# ============================================================================
+def sas_to_parquet(src: Path, dst: Path, chunk_rows: int = CHUNK_ROWS) -> None:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk."""
+    writer, schema = None, None
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            # Force text columns to string so an all-null first chunk doesn't lock a null type
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+        if writer is None:
+            # Source has no rows: still write the schema so read_parquet works
+            empty = pd.read_sas(str(src), encoding="latin1")
+            for col in empty.columns[empty.dtypes == object]:
+                empty[col] = empty[col].astype("string")
+            table = pa.Table.from_pandas(empty, preserve_index=False)
+            writer = pq.ParquetWriter(str(dst), table.schema, compression="snappy")
+            writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+def convert_input(sas_path: Path, tag: str) -> Path:
+    """Convert one .sas7bdat input to a temporary parquet file and return its path."""
+    if not sas_path.exists():
+        raise FileNotFoundError(f"[{tag}] input not found: {sas_path}")
+    dst = TMP_DIR / f"{tag}.parquet"
+    print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
+    sas_to_parquet(sas_path, dst)
+    return dst
+
+
+# ============================================================================
+# STEP 1: REPORT DATE  (LOAN.REPTDATE equivalent -> batch date, source SAS)
 # DATA REPTDAT1; SET LOAN.REPTDATE; SDESC='PUBLIC BANK BERHAD'; ...
 #      CALL SYMPUT('MTHEND',PUT(DAY(REPTDATE),Z2.));
 # ============================================================================
 print("Step 1: Deriving report date (REPTDAT1)...")
 
-# _reptdat1 = get_reptdate_values(year_format="%Y")
-
 # ---- FOR VALIDATION: force report date to 8 August 2026 ----
-# Comment out this override and uncomment the original line below for production.
-from datetime import date
-FIXED_DATE = date(2026, 8, 9) - timedelta(days=1)
-# _reptdat1 = get_reptdate_values(year_format="%Y")
-# Create a simple object with the fixed date
-class Dummy:
-    pass
-_reptdat1 = Dummy()
-_reptdat1.reptdate = FIXED_DATE
+# from datetime import date
+# FIXED_DATE = date(2026, 8, 9) - timedelta(days=1)
+# class Dummy:
+#     pass
+# _reptdat1 = Dummy()
+# _reptdat1.reptdate = FIXED_DATE
 # -----------------------------------------------------------
 
+REPTDATE = get_batch_date(BATCH_SOURCE)
 SDESC   = "PUBLIC BANK BERHAD"
-RDATE   = _reptdat1.reptdate.strftime("%d/%m/%y")    # DDMMYY8.
-RYEAR   = _reptdat1.reptdate.strftime("%Y")          # YEAR4.
-MTHNAM  = _reptdat1.reptdate.strftime("%B")          # MONNAME.
-MTHEND  = f"{_reptdat1.reptdate.day:02d}"            # Z2.
+RDATE   = REPTDATE.strftime("%d/%m/%y")    # DDMMYY8.
+RYEAR   = REPTDATE.strftime("%Y")          # YEAR4.
+MTHNAM  = REPTDATE.strftime("%B")          # MONNAME.
+MTHEND  = f"{REPTDATE.day:02d}"            # Z2.
 
 print(f"  SDESC  : {SDESC}")
 print(f"  RDATE  : {RDATE}")
@@ -227,20 +266,19 @@ print(f"  MTHNAM : {MTHNAM}")
 print(f"  MTHEND : {MTHEND}")
 
 # ============================================================================
-# STEP 2: WEEK / MONTH DERIVATION  (BNMK.REPTDATE equivalent — no
-# physical file, see module docstring)
+# STEP 2: WEEK / MONTH DERIVATION  (BNMK.REPTDATE equivalent -> same batch date)
 # DATA REPTDATE; SET BNMK.REPTDATE; MM=MONTH(SXDATE);
-#   custom week buckets (1-8='4', 9-15='1', 16-22='2', else='3');
+#   custom week buckets;
 #   IF WK='4' THEN roll back one month (and one year if January).
 # ============================================================================
 print("\nStep 2: Deriving week/month bucket (REPTDATE)...")
 
-SXDATE = _reptdat1.reptdate
+SXDATE = REPTDATE
 # SXDATE = date(2026, 8, 8)
 _day = SXDATE.day
-if 1 <= _day <= 7:
+if 1 <= _day <= 8:
     WK = "4"
-elif 8 <= _day <= 15:
+elif 9 <= _day <= 15:
     WK = "1"
 elif 16 <= _day <= 22:
     WK = "2"
@@ -271,16 +309,18 @@ print(f"  RPDATE    : {RPDATE}")
 # Following EIIWKAPE.py's convention, INPUT_BNM_ELW_DIR is kept static
 # rather than re-derived per REPTYEAR (see module docstring).
 
+INPUT_BNM_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"      # bnm_elw
+
 # ============================================================================
 # STEP 3: OUTPUT FILE NAMES
 # SASLIST DSN=SAP.PBB.EIBWKAPD.TEXT (catalogued, no date suffix in local name)
 # ============================================================================
-OUTPUT_FILE      = OUTPUT_DIR / "EIBWKAPD.txt"
-OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / "EIBWKAPD.txt"
+OUTPUT_FILE      = OUTPUT_DIR / f"EIBWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
+OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / f"EIBWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
 
 # PUT //SAP.PBB.EIBWKAPD.TEXT  EIBWKAPD_MTH.TXT   (if NOWK='4')
 # PUT //SAP.PBB.EIBWKAPD.TEXT  EIBWKAPD_WK&NOWK..TXT  (otherwise)
-SFTP_REMOTE_NAME = "EIBWKAPD_MTH.TXT" if NOWK == "4" else f"EIBWKAPD_WK{NOWK}.TXT"
+SFTP_REMOTE_NAME = f"EIBWKAPD_MTH{REPTMON}.TXT" if NOWK == "4" else f"EIBWKAPD_WK{NOWK}.TXT"
 
 print(f"  Output file        : {OUTPUT_FILE.name}")
 print(f"  NSRS copy          : {OUTPUT_NSRS_FILE.name}")
@@ -323,62 +363,6 @@ def _title_lines(*titles: str) -> list[str]:
         # lines.append(_line(buf, "1" if i == 0 else " "))
         lines.append(_line(buf, " "))
     return lines
-
-
-# def _render_pivot_report(
-#     df: pl.DataFrame,
-#     title_lines: list[str],
-#     row_col: str,
-#     all_label: str,
-#     class_col: str,
-#     value_specs: list[tuple],
-#     rts: int,
-# ) -> list[str]:
-#     """
-#     Generic emulation of PROC TABULATE: rows = distinct row_col values plus
-#     an ALL/grand-total row, columns = distinct class_col values, each
-#     showing one or more summed value columns (COMMA-formatted).
-#     """
-#     # If there is no data, return nothing (no titles, no headers)
-#     if df.is_empty():
-#         return []
-
-#     lines = list(title_lines)
-
-#     class_vals = sorted(df[class_col].drop_nulls().unique().to_list())
-#     hdr = _new_buf()
-#     pos = rts + 1
-#     col_starts = {}
-#     for cv in class_vals:
-#         for (col, label, width, dec) in value_specs:
-#             col_starts[(cv, col)] = pos
-#             seg = cv if len(value_specs) == 1 else f"{cv[:width - len(label) - 1]} {label}"
-#             _put(hdr, pos, seg[:width].rjust(width))
-#             pos += width
-#     lines.append(_line(hdr))
-#     lines.append(" " + "-" * (pos - 2))
-
-#     grand = {}
-#     row_vals = sorted(df[row_col].drop_nulls().unique().to_list())
-#     for rv in row_vals:
-#         buf = _new_buf()
-#         _put(buf, 1, str(rv)[:rts])
-#         sub = df.filter(pl.col(row_col) == rv)
-#         for cv in class_vals:
-#             cell = sub.filter(pl.col(class_col) == cv)
-#             for (col, label, width, dec) in value_specs:
-#                 val = float(cell[col].sum()) if len(cell) else 0.0
-#                 grand[(cv, col)] = grand.get((cv, col), 0.0) + val
-#                 _put(buf, col_starts[(cv, col)], _fmt_comma(val, width, dec))
-#         lines.append(_line(buf))
-
-#     buf = _new_buf()
-#     _put(buf, 1, all_label[:rts])
-#     for cv in class_vals:
-#         for (col, label, width, dec) in value_specs:
-#             _put(buf, col_starts[(cv, col)], _fmt_comma(grand.get((cv, col), 0.0), width, dec))
-#     lines.append(_line(buf))
-#     return lines
 
 
 def _fmt_num_fit(value, width: int, decimals: int = 2) -> str:
@@ -647,23 +631,11 @@ def _paginate_with_groups(lines: list[str], page_size: int, header_lines: list[s
 # ============================================================================
 print("\nStep 4: Building REP2 (filtered)...")
 
-con = duckdb.connect(database=":memory:")
-# rep2_filtered = con.execute(f"""
-#     SELECT
-#         CAST(BNMCODE AS VARCHAR) AS BNMCODE,
-#         CAST(UTSTY   AS VARCHAR) AS UTSTY,
-#         CAST(UTREF   AS VARCHAR) AS UTREF,
-#         CAST(ELDAY   AS VARCHAR) AS ELDAY,
-#         CAST(AMOUNT  AS DOUBLE)  AS AMOUNT,
-#         CAST(NETAMT  AS DOUBLE)  AS NETAMT,
-#         CAST(COSTDED AS DOUBLE)  AS COSTDED
-#     FROM read_parquet('{rep2_cache.as_posix()}')
-#     WHERE NOT (
-#         UTSTY IN ('CB1','CF1','CNT','SAC','SMC','ISB')
-#         AND UTREF NOT IN ('DLG','IDLG')
-#     )
-# """).pl()
+rep2_cache = convert_input(
+    INPUT_BNMK_REP2_DIR / f"rep2{REPTMON}{WK}.sas7bdat", "bnmk_rep2"
+)
 
+con = duckdb.connect(database=":memory:")
 rep2_filtered = con.execute(f"""
     SELECT
         TRIM(CAST(BNMCODE AS VARCHAR)) AS BNMCODE,
@@ -691,21 +663,11 @@ print(f"  REP2 (filtered) rows: {len(rep2_filtered):,}")
 # ============================================================================
 print("\nStep 5: Building REP4 (filtered)...")
 
-con = duckdb.connect(database=":memory:")
-# rep4_raw = con.execute(f"""
-#     SELECT
-#         CAST(BNMCODE AS VARCHAR) AS BNMCODE,
-#         CAST(UTSTY   AS VARCHAR) AS UTSTY,
-#         CAST(UTREF   AS VARCHAR) AS UTREF,
-#         CAST(ELDAY   AS VARCHAR) AS ELDAY,
-#         CAST(AMOUNT  AS DOUBLE)  AS AMOUNT
-#     FROM read_parquet('{rep4_cache.as_posix()}')
-#     WHERE NOT (
-#         UTSTY IN ('CB1','CF1','CNT','SAC','SMC','ISB')
-#         AND UTREF NOT IN ('DLG','IDLG')
-#     )
-# """).pl()
+rep4_cache = convert_input(
+    INPUT_BNMK_REP4_DIR / f"rep4{REPTMON}{WK}.sas7bdat", "bnmk_rep4"
+)
 
+con = duckdb.connect(database=":memory:")
 rep4_raw = con.execute(f"""
     SELECT
         TRIM(CAST(BNMCODE AS VARCHAR)) AS BNMCODE,
@@ -738,26 +700,41 @@ print(f"  REP4 (filtered) rows: {len(rep4_filtered):,}")
 # ============================================================================
 print("\nStep 6: Rendering PBBELQ daily EL detail reports...")
 
-elw1 = None  # loaded lazily inside PBBELQ on first call via build_elw1()
+# Inputs owned by this program and handed to PBBELQ (%INC equivalent).
+tbl1_cache = convert_input(
+    INPUT_BNMK_TBL1_DIR / f"tbl1{REPTMON}{NOWK}.sas7bdat", "bnmk_tbl1"
+)
+dci_cache = convert_input(
+    INPUT_BNMK_DCI_DIR / f"dci{REPTMON}{NOWK}.sas7bdat", "bnmk_dci"
+)
+gold_cache = convert_input(
+    INPUT_ELG_GOLD_DIR / f"gold{REPTMON}{NOWK}.sas7bdat", "elg_gold"
+)
+# BNM ELW: also reused by Step 9 (NOWK == WK, same physical file)
+elw_wk_cache = convert_input(
+    INPUT_BNM_ELW_DIR / f"elw{REPTMON}{WK}.sas7bdat", "bnm_elw"
+)
 
 from PBBELQ import build_elw1 as _pbbelq_build_elw1
-elw1 = _pbbelq_build_elw1(REPTMON, NOWK)
+elw1 = _pbbelq_build_elw1(elw_wk_cache)
 
 pbbelq_lines: list[str] = []
 for day_code in ("DAYA", "DAYB", "DAYC", "DAYD", "DAYE", "DAYF", "DAYG", "DAYH"):
     pbbelq_lines.extend(
         prtel(
             day_code,
-            reptmon=REPTMON, nowk=NOWK, sdesc=SDESC, rdate=RDATE,
+            sdesc=SDESC, rdate=RDATE,
             rep2_df=rep2_filtered, rep4_df=rep4_filtered, elw1=elw1,
+            tbl1_pq=tbl1_cache, dci_pq=dci_cache, gold_pq=gold_cache,
         )
     )
 
 pbbelq_lines.extend(
     prteli(
         "DAYI",
-        reptmon=REPTMON, nowk=NOWK, rdate=RDATE,
+        nowk=NOWK, rdate=RDATE,
         rep2_df=rep2_filtered, rep4_df=rep4_filtered, elw1=elw1,
+        tbl1_pq=tbl1_cache, dci_pq=dci_cache, gold_pq=gold_cache,
     )
 )
 
@@ -798,61 +775,6 @@ print(f"  REP2 rows: {len(rep2):,}")
 # ============================================================================
 # STEP 8: RENTAS SECURITIES REPORT  (PROC TABULATE #1)
 # ============================================================================
-# print("\nStep 8: Rendering RENTAS securities report...")
-
-# title1 = _title_lines(
-#     f"PUBLIC BANK BERHAD -REPORT DATE {RDATE}",
-#     "SPECIFIED & NON-SPECIFIED RENTAS SECURITIES FROM TRADING BOOK",
-#     f"(DAILY KAPITI STOCK REPORT) WEEK {WK} {MTHNAM} {RYEAR}",
-# )
-# # report1_lines = _render_pivot_report(
-# #     rep2, title1,
-# #     row_col="BNMCODG", all_label="TOTAL RM MARKETABLE SECURITIES",
-# #     class_col="ELDAY", value_specs=[("AMOUNT", "", 16, 2)], rts=30,
-# # )
-
-# # Get sorted ELDAY values from rep2
-# elday_values = sorted(rep2["ELDAY"].drop_nulls().unique().to_list())
-
-# # Split into two pages if more than 6 days (original SAS behaviour)
-# MAX_DAYS_PER_PAGE = 6
-# if len(elday_values) > MAX_DAYS_PER_PAGE:
-#     first_elday = elday_values[:MAX_DAYS_PER_PAGE]
-#     second_elday = elday_values[MAX_DAYS_PER_PAGE:]
-
-#     # First part: DAYA–DAYF
-#     report1_lines = _render_pivot_report(
-#         rep2, title1,
-#         row_col="BNMCODG",
-#         all_label="TOTAL RM MARKETABLE SECURITIES",
-#         class_col="ELDAY",
-#         value_specs=[("AMOUNT", "", 16, 2)],
-#         rts=30,
-#         class_vals=first_elday,
-#         page_num=1
-#     )
-
-#     # Second part: DAYG–DAYI (with continuation header)
-#     cont_title = _title_lines(
-#         "(Continued)",
-#         "PUBLIC BANK BERHAD -REPORT DATE " + RDATE,
-#         "SPECIFIED & NON-SPECIFIED RENTAS SECURITIES FROM TRADING BOOK",
-#         "(DAILY KAPITI STOCK REPORT) WEEK " + WK + " " + MTHNAM + " " + RYEAR,
-#     )
-#     report1_lines += _render_pivot_report(
-#         rep2, cont_title,
-#         row_col="BNMCODG", all_label="TOTAL RM MARKETABLE SECURITIES",
-#         class_col="ELDAY", value_specs=[("AMOUNT", "", 16, 2)],
-#         rts=30, class_vals=second_elday, page_num=2
-#     )
-# else:
-#     report1_lines = _render_pivot_report(
-#         rep2, title1,
-#         row_col="BNMCODG", all_label="TOTAL RM MARKETABLE SECURITIES",
-#         class_col="ELDAY", value_specs=[("AMOUNT", "", 16, 2)],
-#         rts=30, class_vals=elday_values, page_num=1
-#     )
-
 print("\nStep 8: Rendering RENTAS securities report...")
 report1_lines = _render_pivot_table(
     rep2,
@@ -878,14 +800,7 @@ print("\nStep 9: Building variance report (KAPITI vs WALKER)...")
 
 repov = rep2.group_by(["BNMCODE", "ELDAY"]).agg(pl.col("AMOUNT").sum().alias("AMOUNT"))
 
-
-
 con = duckdb.connect(database=":memory:")
-# elw_wk_raw = con.execute(f"""
-#     SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(ELDAY AS VARCHAR) ELDAY,
-#            CAST(AMOUNT AS DOUBLE) AMOUNT
-#     FROM read_parquet('{elw_wk_cache.as_posix()}')
-# """).pl()
 
 elw_wk_raw = con.execute(f"""
     SELECT TRIM(CAST(BNMCODE AS VARCHAR)) BNMCODE, TRIM(CAST(ELDAY AS VARCHAR)) ELDAY,
@@ -917,34 +832,6 @@ variance_df = repov.join(walw, on=["BNMCODE", "ELDAY"], how="left").with_columns
     (pl.col("AMOUNT") - pl.col("WALWAMT")).alias("VARIANC")
 )
 
-# title2 = _title_lines("VARIANCE BETWEEN KAPITI AND WALKER")
-# # report2_lines = _render_pivot_report(
-# #     variance_df, title2,
-# #     row_col="BNMCODE", all_label="TOTAL ",
-# #     class_col="ELDAY",
-# #     value_specs=[
-# #         ("AMOUNT", "KAPITI", 16, 2),
-# #         ("WALWAMT", "WALKER", 16, 2),
-# #         ("VARIANC", "VARIANCE", 16, 2),
-# #     ],
-# #     rts=34,
-# # )
-
-# report2_lines = _render_pivot_report(
-#     variance_df, title2,
-#     row_col="BNMCODE",
-#     all_label="TOTAL ",
-#     class_col="ELDAY",
-#     value_specs=[
-#         ("AMOUNT", "KAPITI", 16, 2),
-#         ("WALWAMT", "WALKER", 16, 2),
-#         ("VARIANC", "VARIANCE", 16, 2),
-#     ],
-#     rts=34,
-#     class_vals=elday_values,
-#     page_num=1
-# )
-
 report2_lines = _render_pivot_table(
     variance_df, ["VARIANCE BETWEEN KAPITI AND WALKER", ""],
     row_col="BNMCODE", all_label="TOTAL ",
@@ -971,33 +858,6 @@ print("\nStep 10: Building Rev Repo report...")
 rep0 = rep2_filtered.filter(pl.col("BNMCODE") == "3250000000000Y").with_columns(
     (pl.col("BNMCODE") + "-" + pl.col("UTSTY") + " " + pl.col("UTREF").str.slice(0, 5)).alias("BNMCODG")
 )
-
-# title3 = _title_lines("REV REPO AT PURCHASE PROCEEDS")
-# # report3_lines = _render_pivot_report(
-# #     rep0, title3,
-# #     row_col="BNMCODG", all_label="TOTAL ",
-# #     class_col="ELDAY",
-# #     value_specs=[
-# #         ("AMOUNT", "AMOUNT", 16, 2),
-# #         ("COSTDED", "(-) PURC PROC.", 16, 2),
-# #         ("NETAMT", "MARKET SEC ", 16, 2),
-# #     ],
-# #     rts=30,
-# # )
-
-# report3_lines = _render_pivot_report(
-#     rep0, title3,
-#     row_col="BNMCODG", all_label="TOTAL ",
-#     class_col="ELDAY",
-#     value_specs=[
-#         ("AMOUNT", "AMOUNT", 16, 2),
-#         ("COSTDED", "(-) PURC PROC.", 16, 2),
-#         ("NETAMT", "MARKET SEC ", 16, 2),
-#     ],
-#     rts=30,
-#     class_vals=elday_values,
-#     page_num=1
-# )
 
 report3_lines = _render_pivot_table(
     rep0, ["REV REPO AT PURCHASE PROCEEDS"],
@@ -1053,12 +913,7 @@ def paginate_block(block: list[str], page_size: int, with_groups: bool = False) 
     else:
         return _paginate_simple(block, page_size, header)
 
-# # Paginate pivot reports (no groups)
-# paginated_reports = []
-# for report_lines in [report1_lines, report2_lines, report3_lines]:
-#     if report_lines:
-#         paginated_reports.extend(paginate_block(report_lines, PAGE_SIZE, with_groups=False))
-
+# Paginate pivot reports (no groups)
 paginated_reports = report1_lines + report2_lines + report3_lines
 
 # Split pbbelq_lines into day blocks, including the bank name
@@ -1089,9 +944,6 @@ paginated_pbbelq = []
 for block in day_blocks:
     paginated_pbbelq.extend(paginate_block(block, PAGE_SIZE, with_groups=True))
 
-# # Combine all reports
-# all_lines = paginated_reports + paginated_pbbelq
-
 # Combine all reports: EL details first, then RENTAS, then Variance
 all_lines = paginated_pbbelq + paginated_reports
 
@@ -1115,31 +967,20 @@ print(f"  NSRS copy written : {OUTPUT_NSRS_FILE}")
 
 # ============================================================================
 # STEP 13: SFTP THE REPORT TO THE DATA REPORT REPOSITORY (DRR)
-# RUNSFTP step -- lzopts servercp=..., cd "FD-BNM REPORTING/PBB/BNM RPTG"
+# RUNSFTP step -- cd "FD-BNM REPORTING/PBB/BNM RPTG"; PUT EIBWKAPD -> remote name
 # ============================================================================
 print("\nStep 13: Transferring output via SFTP...")
 
-# HOST_DESC lookup key against ctl_dwh_sftp_info.sas7bdat is not yet
-# confirmed for this DRR destination, so the transfer is documented here
-# rather than executed silently against an unverified host entry.
-#
-# from EDW_TRANSFORMATION import get_sftp_info
-# import paramiko
-#
-# sftp_info = get_sftp_info("DRR")  # HOST_DESC placeholder -- confirm key
-# transport = paramiko.Transport((sftp_info.host, sftp_info.port))
-# transport.connect(username=sftp_info.username, password=sftp_info.password)
-# sftp = paramiko.SFTPClient.from_transport(transport)
-# sftp.chdir(SFTP_REMOTE_DIR)
-# sftp.put(str(OUTPUT_FILE), SFTP_REMOTE_NAME)
-# sftp.close()
-# transport.close()
+sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
 
+print(f"  Host        : {SFTP_HOST_DESC}")
 print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
 print(f"  Remote name : {SFTP_REMOTE_NAME}")
-print("  (SFTP transfer call left commented -- HOST_DESC key unconfirmed)")
 
 del rep2, rep2_filtered, rep4_filtered, rep0, variance_df, pbbelq_lines
 gc.collect()
+
+# Remove temporary parquet files
+_TMP.cleanup()
 
 print("\nEIBWKAPE complete.")
