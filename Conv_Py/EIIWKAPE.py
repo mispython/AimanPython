@@ -57,35 +57,46 @@ NON-FILE / DERIVED INPUTS
 """
 
 import gc
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
 from PIBELQ import build_elw1, prtel, prteli
 
 # NOTE: %INC PGM stated in JCL, but PBB.PROGRAM library holds SAS source
 # code (compiled macros), not data - it has no python equivalent to import.
 
 # ============================================================================
+# CONTROL FILE CONFIGURATION
+# ============================================================================
+CTL_DIR        = Path("/sasdata/dwh/control")
+CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"   # all dates
+CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"    # all SFTP info
+BATCH_SOURCE   = "SAS"                                     # SOURCE_SYSTEM_CD used for report date
+
+# ============================================================================
 # PATH CONFIGURATION (each physical input kept independent)
 # ============================================================================
-# Production Path
-BASE_DIR    = Path("/dwh - KENA KONFEMKAN DULU KAT MANA")
-INPUT_BNMK_REP4X_DIR = BASE_DIR / "BNMK"                 # bnmk_rep4x
-INPUT_BNMK_REP2_DIR  = BASE_DIR / "BNMK"                 # bnmk_rep2
-INPUT_BNMS_ELSCD_DIR = BASE_DIR / "BNMS"                 # bnmk_elscd
-INPUT_BNM_ELW_DIR    = BASE_DIR / "BNM"                  # bnm_elw
+# Production Path       KENA KONFEMKAN D%TOYYYY
+BASE_DIR    = Path("/exdwh/host")
+INPUT_BNMK_REP4X_DIR = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_rep4x
+INPUT_BNMK_REP2_DIR  = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_rep2    (also used by PIBELQ)
+INPUT_BNMK_TBL1_DIR  = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_tbl1    (used by PIBELQ)
+INPUT_BNMS_ELSCD_DIR = BASE_DIR / "NEED TO CONFIRMED WITH PAS"  # bnms_elscd
+
+ELW_PATH             = Path("/host_pq/mis/input/year")
+# INPUT_BNM_ELW_DIR    = BNM_ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
+# INPUT_BNMB_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
 
 OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIIWKAPE")
 OUTPUT_NSRS_DIR = OUTPUT_DIR / "nsrs"
-for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
 
 # # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
@@ -93,8 +104,10 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
 
 # INPUT_BNMK_REP4X_DIR = STG_DIR / "BNMK"                 # bnmk_rep4x
 # INPUT_BNMK_REP2_DIR  = STG_DIR / "BNMK"                 # bnmk_rep2
-# INPUT_BNMS_ELSCD_DIR = STG_DIR / "BNMS"                 # bnmk_elscd
+# INPUT_BNMK_TBL1_DIR  = STG_DIR / "BNMK"                 # bnmk_tbl1
+# INPUT_BNMS_ELSCD_DIR = STG_DIR / "BNMS"                 # bnms_elscd
 # INPUT_BNM_ELW_DIR    = STG_DIR / "BNM"                  # bnm_elw
+# INPUT_BNMB_ELW_DIR   = STG_DIR / "BNMB"                 # bnmb_elw
 
 # # INPUT_BNMK_REP4X_DIR = STG_DIR / "BNMK" / "rep4x2026081.sas7bdat"
 # # INPUT_BNMK_REP2_DIR  = STG_DIR / "BNMK" / "rep2081.sas7bdat"
@@ -104,13 +117,21 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
 # OUTPUT_DIR      = BASE_DIR / "output" / "EIIWKAPE"
 # OUTPUT_NSRS_DIR = BASE_DIR / "output" / "EIIWKAPE" / "nsrs"
 
-# Parquet cache directory — shared with PIBELQ.py (same BNMK REP2 dataset
-# is read by both programs for the same REPTMON/NOWK, so caching once
-# here avoids a duplicate conversion when PIBELQ.py runs in-process)
-CACHE_DIR = BASE_DIR / "input" / "cache" / "EIIWKAPE"
+# # Output file names (no date: the JCL names carry none)
+# OUTPUT_FILE      = OUTPUT_DIR / "EIIWKAPD.txt"
+# OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / "EIIWKAPD.txt"
 
-for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR, CACHE_DIR):
+# Temporary parquet area (deleted when the program ends; None = system temp)
+TEMP_DIR = None
+
+for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+
+# ============================================================================
+# SFTP CONFIGURATION (credentials come from ctl_dwh_sftp_info.sas7bdat)
+# ============================================================================
+SFTP_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in the control file
+SFTP_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
 
 # ============================================================================
 # GLOBAL CONFIGURATION
@@ -118,84 +139,106 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR, CACHE_DIR):
 CHUNK_ROWS = 500_000
 PAGE_SIZE = 60
 
-# ============================================================================
-# SFTP CONFIGURATION
-# ============================================================================
-# RUNSFTP step uploads the report to "FD-BNM REPORTING/PIBB/BNM RPTG" on the
-# Data Report Repository (DRR) host. Following project convention, paramiko
-# is used with credentials resolved via EDW_TRANSFORMATION.get_sftp_info().
-# HOST_DESC key for the DRR host is not confirmed against
-# ctl_dwh_sftp_info.sas7bdat yet, so the actual transfer call is left as a
-# documented placeholder below (see Step 13).
-# from EDW_TRANSFORMATION import get_sftp_info
-SFTP_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
+_TMP    = tempfile.TemporaryDirectory(prefix="EIIWKAPE_", dir=TEMP_DIR)
+TMP_DIR = Path(_TMP.name)
 
 # ============================================================================
-# HELPER: CACHE STAMP + STREAM .sas7bdat -> PARQUET
-# (identical pattern to EIBDLN1M.py: freshness check via mtime, PyArrow
-# ParquetWriter with schema locked on first chunk)
+# HELPER: BATCH DATE FROM CONTROL FILE
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
 
 
-def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    
-    # Read the whole SAS file into a pandas DataFrame
+# ============================================================================
+# HELPER: SFTP INFO FROM CONTROL FILE + UPLOAD
+# ============================================================================
+def get_sftp_info(host_desc: str) -> dict:
+    """Read SFTP_ID / SFTP_PW / HOST_IP for the given HOST_DESC from the control file."""
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ("SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"):
+        ctl[col] = ctl[col].fillna("").astype(str).str.strip()
+    hit = ctl.loc[ctl["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"user": row["SFTP_ID"], "password": row["SFTP_PW"], "host": row["HOST_IP"]}
+
+
+def sftp_put(host_desc: str, remote_dir: str, local_path: Path,
+             remote_name: str, port: int = 22) -> None:
+    """Upload local_path to remote_dir/remote_name on the host identified by host_desc."""
+    info = get_sftp_info(host_desc)
+    transport = paramiko.Transport((info["host"], port))
     try:
-        df = pd.read_sas(sas_path, encoding="latin1")
-    except Exception as e:
-        raise RuntimeError(f"Failed to read SAS file {sas_path}: {e}")
-    
-    # Convert to PyArrow Table (this preserves the schema even if df is empty)
-    table = pa.Table.from_pandas(df, preserve_index=False)
-    
-    # Write to Parquet
-    writer = pq.ParquetWriter(cache_path, table.schema, compression="snappy")
-    writer.write_table(table)
-    writer.close()
-    
-    print(f"  [{tag}] Done — {len(df):,} rows cached.")
-
-
-# def _load_cached(sas_path: Path, tag: str) -> Path:
-#     """Resolve <stem>.parquet cache under CACHE_DIR, converting if stale."""
-#     cache_path = CACHE_DIR / f"{sas_path.stem}.parquet"
-#     if _cache_is_fresh(sas_path, cache_path):
-#         print(f"  [{tag}] Cache fresh — skipping conversion.")
-#     else:
-#         _sas_to_parquet(sas_path, cache_path, tag)
-#     return cache_path
-
-
-def _load_cached(sas_path: Path, tag: str) -> Path:
-    """Resolve <parent>_<stem>.parquet cache under CACHE_DIR, converting if stale."""
-    # Include directory name to avoid collisions (e.g., bnm_elw081.parquet vs bnmb_elw081.parquet)
-    cache_name = f"{sas_path.parent.name}_{sas_path.stem}.parquet"
-    cache_path = CACHE_DIR / cache_name
-    if _cache_is_fresh(sas_path, cache_path):
-        print(f"  [{tag}] Cache fresh — skipping conversion.")
-    else:
-        _sas_to_parquet(sas_path, cache_path, tag)
-    return cache_path
+        transport.connect(username=info["user"], password=info["password"])
+        sftp = paramiko.SFTPClient.from_transport(transport)
+        try:
+            sftp.chdir(remote_dir)
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
+    finally:
+        transport.close()
 
 
 # ============================================================================
-# STEP 1: REPORT DATE  (LOAN.REPTDATE equivalent — no physical file, see
-# module docstring "NON-FILE / DERIVED INPUTS")
+# HELPER: STREAM .sas7bdat -> TEMPORARY PARQUET (schema locked on first chunk)
+# ============================================================================
+def sas_to_parquet(src: Path, dst: Path, chunk_rows: int = CHUNK_ROWS) -> None:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk."""
+    writer, schema = None, None
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            # Force text columns to string so an all-null first chunk doesn't lock a null type
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+        if writer is None:
+            # Source has no rows: still write the schema so read_parquet works
+            empty = pd.read_sas(str(src), encoding="latin1")
+            for col in empty.columns[empty.dtypes == object]:
+                empty[col] = empty[col].astype("string")
+            table = pa.Table.from_pandas(empty, preserve_index=False)
+            writer = pq.ParquetWriter(str(dst), table.schema, compression="snappy")
+            writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+def convert_input(sas_path: Path, tag: str) -> Path:
+    """Convert one .sas7bdat input to a temporary parquet file and return its path."""
+    if not sas_path.exists():
+        raise FileNotFoundError(f"[{tag}] input not found: {sas_path}")
+    dst = TMP_DIR / f"{tag}.parquet"
+    print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
+    sas_to_parquet(sas_path, dst)
+    return dst
+
+
+# ============================================================================
+# STEP 1: REPORT DATE  (LOAN.REPTDATE equivalent -> batch date, source SAS)
 # DATA REPTDAT1; SET LOAN.REPTDATE; SDESC='PUBLIC ISLAMIC BANK BERHAD'; ...
 # ============================================================================
 print("Step 1: Deriving report date (REPTDAT1)...")
 
-_reptdat1 = get_reptdate_values(year_format="%Y")
+REPTDATE = get_batch_date(BATCH_SOURCE)
 SDESC   = "PUBLIC ISLAMIC BANK BERHAD"
-RDATE   = _reptdat1.reptdate.strftime("%d/%m/%y")   # DDMMYY8.
-RYEAR   = _reptdat1.reptdate.strftime("%Y")          # YEAR4.
-MTHNAM  = _reptdat1.reptdate.strftime("%B").upper()  # MONNAME.
+RDATE   = REPTDATE.strftime("%d/%m/%y")   # DDMMYY8.
+RYEAR   = REPTDATE.strftime("%Y")          # YEAR4.
+MTHNAM  = REPTDATE.strftime("%B").upper()  # MONNAME.  (see flag 2)
 
 print(f"  SDESC  : {SDESC}")
 print(f"  RDATE  : {RDATE}")
@@ -203,15 +246,14 @@ print(f"  RYEAR  : {RYEAR}")
 print(f"  MTHNAM : {MTHNAM}")
 
 # ============================================================================
-# STEP 2: WEEK / MONTH DERIVATION  (BNMK.REPTDATE equivalent — no
-# physical file, see module docstring)
+# STEP 2: WEEK / MONTH DERIVATION  (BNMK.REPTDATE equivalent -> same batch date)
 # DATA REPTDATE; SET BNMK.REPTDATE; MM=MONTH(SXDATE);
 #   custom week buckets (1-8='4', 9-15='1', 16-22='2', else='3');
 #   IF WK='4' THEN roll back one month (and one year if January).
 # ============================================================================
 print("\nStep 2: Deriving week/month bucket (REPTDATE)...")
 
-SXDATE = _reptdat1.reptdate
+SXDATE = REPTDATE
 _day = SXDATE.day
 if 1 <= _day <= 8:
     WK = "4"
@@ -242,16 +284,19 @@ print(f"  REPTMON   : {REPTMON}")
 print(f"  REPTYEAR  : {REPTYEAR}")
 print(f"  RPDATE    : {RPDATE}")
 
+INPUT_BNM_ELW_DIR    = BNM_ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
+INPUT_BNMB_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
+
 # ============================================================================
 # STEP 3: OUTPUT FILE NAMES 
 # SASLIST DSN=SAP.PIBB.EIIWKAPD (catalogued, no date suffix in local name)
 # ============================================================================
-OUTPUT_FILE      = OUTPUT_DIR / "EIIWKAPD.txt"
-OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / "EIIWKAPD.txt"
+OUTPUT_FILE      = OUTPUT_DIR / f"EIIWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
+OUTPUT_NSRS_FILE = OUTPUT_NSRS_DIR / f"EIIWKAPD_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
 
 # PUT //SAP.PIBB.EIIWKAPD  EIIWKAPD_MTH.TXT   (if NOWK='4')
 # PUT //SAP.PIBB.EIIWKAPD  EIIWKAPD_WK&NOWK..TXT  (otherwise)
-SFTP_REMOTE_NAME = "EIIWKAPD_MTH.TXT" if NOWK == "4" else f"EIIWKAPD_WK{NOWK}.TXT"
+SFTP_REMOTE_NAME = f"EIIWKAPD_MTH{REPTMON}.TXT" if NOWK == "4" else f"EIIWKAPD_WK{NOWK}.TXT"
 
 print(f"  Output file        : {OUTPUT_FILE.name}")
 print(f"  NSRS copy          : {OUTPUT_NSRS_FILE.name}")
@@ -466,13 +511,11 @@ gold_df = pl.DataFrame({
     "AMOUNT": [0.00],
 })
 
-# ============================================================================
-# STEP 5: REP4  (INPUT: BNMK REP4X — see module docstring item 1)
-# ============================================================================
 print("\nStep 5: Building REP4...")
 
-rep4_sas = INPUT_BNMK_REP4X_DIR / f"rep4x{REPTYEAR}{REPTMON}{WK}.sas7bdat"
-rep4_cache = _load_cached(rep4_sas, "BNMK_REP4X")
+rep4_cache = convert_input(
+    INPUT_BNMK_REP4X_DIR / f"rep4x{REPTYEAR}{REPTMON}{WK}.sas7bdat", "bnmk_rep4x"
+)
 
 # con = duckdb.connect(database=":memory:")
 # rep4 = con.execute(f"""
@@ -497,7 +540,7 @@ rep4_raw = con.execute(f"""
         CAST(UTSTY   AS VARCHAR) AS UTSTY,
         CAST(UTREF   AS VARCHAR) AS UTREF,
         CAST(ELDAY   AS VARCHAR) AS ELDAY,
-        CAST(AMOUNT  AS DOUBLE)  AS AMOUNT,
+        CAST(AMOUNT  AS DOUBLE)  AS AMOUNT
     FROM read_parquet('{rep4_cache.as_posix()}')
     WHERE UTREF IN ('DLG','IDLG')
       AND UTSTY NOT IN ('BMN','CB1')
@@ -520,8 +563,9 @@ print(f"  REP4 rows: {len(rep4):,}")
 # ============================================================================
 print("\nStep 6: Building REP2 (union with REP4, remap, BNMCODG)...")
 
-rep2_sas = INPUT_BNMK_REP2_DIR / f"rep2{REPTMON}{WK}.sas7bdat"
-rep2_cache = _load_cached(rep2_sas, "BNMK_REP2")
+rep2_cache = convert_input(
+    INPUT_BNMK_REP2_DIR / f"rep2{REPTMON}{WK}.sas7bdat", "bnmk_rep2"
+)
 
 con = duckdb.connect(database=":memory:")
 rep2_base = con.execute(f"""
@@ -580,11 +624,13 @@ print("\nStep 8: Building variance report (KAPITI vs WALKER)...")
 
 repov = rep2.group_by(["BNMCODE", "ELDAY"]).agg(pl.col("AMOUNT").sum().alias("AMOUNT"))
 
-elscd_sas = INPUT_BNMS_ELSCD_DIR / f"elscd{REPTMON}{WK}.sas7bdat"
-elscd_cache = _load_cached(elscd_sas, "BNMS_ELSCD")
+elscd_cache = convert_input(
+    INPUT_BNMS_ELSCD_DIR / f"elscd{REPTMON}{WK}.sas7bdat", "bnms_elscd"
+)
 
-elw_sas = INPUT_BNM_ELW_DIR / f"elw{REPTMON}{WK}.sas7bdat"
-elw_cache = _load_cached(elw_sas, "BNM_ELW")
+elw_cache = convert_input(
+    INPUT_BNM_ELW_DIR / f"elw{REPTMON}{WK}.sas7bdat", "bnm_elw"
+)
 
 con = duckdb.connect(database=":memory:")
 walw_base = con.execute(f"""
@@ -655,23 +701,35 @@ gc.collect()
 # ============================================================================
 print("\nStep 10: Rendering PIBELQ daily EL detail reports...")
 
-elw1 = build_elw1(REPTMON, NOWK, SDESC)
+# Inputs owned by this program and handed to PIBELQ (%INC equivalent).
+# BNMK REP2 and BNM ELW are the same physical files as Steps 6 and 8
+# (NOWK == WK), so their temporary parquet files are reused.
+tbl1_cache = convert_input(
+    INPUT_BNMK_TBL1_DIR / f"tbl1{REPTMON}{NOWK}.sas7bdat", "bnmk_tbl1"
+)
+bnmb_elw_cache = convert_input(
+    INPUT_BNMB_ELW_DIR / f"elw{REPTMON}{NOWK}.sas7bdat", "bnmb_elw"
+)
+
+elw1 = build_elw1(SDESC, bnm_elw_pq=elw_cache, bnmb_elw_pq=bnmb_elw_cache)
 
 pibelq_lines: list[str] = []
 for day_code in ("DAYA", "DAYB", "DAYC", "DAYD", "DAYE", "DAYF", "DAYG", "DAYH"):
     pibelq_lines.extend(
         prtel(
             day_code,
-            reptmon=REPTMON, nowk=NOWK, sdesc=SDESC, rdate=RDATE,
+            sdesc=SDESC, rdate=RDATE,
             gold_df=gold_df, rep4_df=rep4, elw1=elw1,
+            rep2_pq=rep2_cache, tbl1_pq=tbl1_cache,
         )
     )
 
 pibelq_lines.extend(
     prteli(
         "DAYI",
-        reptmon=REPTMON, nowk=NOWK, rdate=RDATE,
+        nowk=NOWK, rdate=RDATE,
         gold_df=gold_df, rep4_df=rep4, elw1=elw1,
+        rep2_pq=rep2_cache, tbl1_pq=tbl1_cache,
     )
 )
 
@@ -773,28 +831,17 @@ print(f"  NSRS copy written : {OUTPUT_NSRS_FILE}")
 
 # ============================================================================
 # STEP 13: SFTP THE REPORT TO THE DATA REPORT REPOSITORY (DRR)
-# RUNSFTP step -- lzopts servercp=..., cd "FD-BNM REPORTING/PIBB/BNM RPTG"
+# RUNSFTP step -- cd "FD-BNM REPORTING/PIBB/BNM RPTG"; PUT EIIWKAPD -> remote name
 # ============================================================================
 print("\nStep 13: Transferring output via SFTP...")
 
-# HOST_DESC lookup key against ctl_dwh_sftp_info.sas7bdat is not yet
-# confirmed for this DRR destination, so the transfer is documented here
-# rather than executed silently against an unverified host entry.
-#
-# from EDW_TRANSFORMATION import get_sftp_info
-# import paramiko
-#
-# sftp_info = get_sftp_info("DRR")  # HOST_DESC placeholder -- confirm key
-# transport = paramiko.Transport((sftp_info.host, sftp_info.port))
-# transport.connect(username=sftp_info.username, password=sftp_info.password)
-# sftp = paramiko.SFTPClient.from_transport(transport)
-# sftp.chdir(SFTP_REMOTE_DIR)
-# sftp.put(str(OUTPUT_FILE), SFTP_REMOTE_NAME)
-# sftp.close()
-# transport.close()
+sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
 
+print(f"  Host        : {SFTP_HOST_DESC}")
 print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
 print(f"  Remote name : {SFTP_REMOTE_NAME}")
-print("  (SFTP transfer call left commented -- HOST_DESC key unconfirmed)")
+
+# Remove temporary parquet files
+_TMP.cleanup()
 
 print("\nEIIWKAPE complete.")
