@@ -59,3 +59,78 @@ SDESC   = "PUBLIC BANK BERHAD"
 
 
 
+============================
+
+import sys
+import tempfile
+from datetime import date, timedelta
+from pathlib import Path
+
+
+
+
+BATCH_SOURCE   = "SAS"      # SOURCE_SYSTEM_CD used for the report date
+PROGRAM_NAME   = "EIIWREXL"
+
+# ----------------------------------------------------------------------------
+# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
+#   ONLY(003) DAY(DAY) MONTH(JANUARY APRIL JULY OCTOBER)
+#   ONLY(004) DAY(DAY) MONTH(JUNE)
+#   ONLY(018) DAY(DAY) MONTH            -> every month
+# Key = day of month, value = set of months (1-12) the program may run.
+# ----------------------------------------------------------------------------
+ALL_MONTHS = set(range(1, 13))
+RUN_SCHEDULE = {
+    3:  {1, 4, 7, 10},
+    4:  {6},
+    18: ALL_MONTHS,
+}
+
+
+
+
+# ============================================================================
+# HELPER: SCHEDULE CHECK (report-date driven)
+# ============================================================================
+def is_scheduled_run(report_date: date) -> bool:
+    """True when report_date's day-of-month / month is in RUN_SCHEDULE."""
+    months = RUN_SCHEDULE.get(report_date.day)
+    return months is not None and report_date.month in months
+
+
+
+
+REPTDATE = get_batch_date(BATCH_SOURCE)
+
+if not is_scheduled_run(REPTDATE):
+    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    sys.exit(0)
+
+_day = REPTDATE.day
+
+
+
+
+_day = REPTDATE.day
+if 1 <= _day <= 8:
+    NOWK = "4"
+elif 9 <= _day <= 15:
+    NOWK = "1"
+elif 16 <= _day <= 22:
+    NOWK = "2"
+else:
+    NOWK = "3"
+
+# Week 4 = month-end dataset, available from the 1st-8th of the next month:
+# the file month (and year, in January) is the previous month.
+if NOWK == "4":
+    _data_date = REPTDATE.replace(day=1) - timedelta(days=1)
+else:
+    _data_date = REPTDATE
+
+REPTDAY  = f"{REPTDATE.day:02d}"           # DD token in input filenames (batch day)
+REPTMON  = f"{_data_date.month:02d}"       # month of the dataset
+REPTYEAR = _data_date.strftime("%y")       # year of the dataset
+REPTWEEK = NOWK
+REPTDT   = REPTDATE.strftime("%d%m%y")     # PUT(REPTDATE,DDMMYYN6.)
