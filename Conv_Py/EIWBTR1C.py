@@ -79,10 +79,12 @@ TABULATE table definition, not a display nicety.
 """
 
 import gc
+import sys
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date
 
 import duckdb
+import paramiko
 import tempfile
 import polars as pl
 import pandas as pd
@@ -105,6 +107,13 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # Batch-date control file (SOURCE_SYSTEM_CD = 'SAS' drives the report date)
 CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
 BATCH_SOURCE   = "SAS"
+
+# SFTP control file and DRR target (ask.py FTPBTR1C)
+SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+DRR_HOST_DESC     = "Data Report Repository (DRR)"
+DRR_REMOTE_DIR    = "FD-BNM REPORTING/PBB/BNM RPTG"
+# Commented in ask.py (kept commented): cd TEXTFILE / cd FIN
+#   PUT //SAP.PBB.EIWBTR1C.TEXT  EIWBTR1C%ODD.%OMM..TXT
 
 # Base folder for the temporary Parquet files (None = system temp).
 # Set a path here if the default temp area is too small.
@@ -141,6 +150,39 @@ def get_batch_date(source_system_cd: str) -> date:
     return pd.Timestamp(hit.iloc[0]).date()
 
 
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row from ctl_dwh_sftp_info.sas7bdat."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl = pd.read_sas(SFTP_CONTROL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError("SFTP control file is missing columns: " + ", ".join(missing_columns))
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}")
+
+    row = rows.iloc[0]
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id = clean(row["SFTP_ID"])
+    sftp_pw = clean(row["SFTP_PW"])
+    host_ip = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [n for n, v in (("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw),
+                                   ("HOST_IP", host_ip)) if not v]
+    if empty_values:
+        raise RuntimeError(f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}")
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
+
 # ============================================================================
 # STEP 1: REPORT DATE
 # ============================================================================
@@ -163,11 +205,11 @@ RPYR, RPMTH, RPDAY = reptdate.year, reptdate.month, reptdate.day
 _day = reptdate.day
 NOWK = "1" if _day == 8 else "2" if _day == 15 else "3" if _day == 22 else "4"
 
-# Generate time stamp
-report_date = date.today() - timedelta(days=1)
-ts = report_date.strftime("%y%m%d")
-
-OUTPUT_FILE = OUTPUT_DIR / f"EIWBTR1C_{ts}.txt"
+# Local file: original DSN has no date -> static name.
+# Remote file (FTPBTR1Cy): EIWBTR1C%ODD.%OMM..TXT -> EIWBTR1C<DD><MM>.TXT,
+# using the batch date from ctl_dwh_batch_dttm.
+OUTPUT_FILE = OUTPUT_DIR / f"EIWBTR1C_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
+REMOTE_FILE = f"EIWBTR1C{REPTDAY}{REPTMON}.TXT"
 
 print(f"  RDATE        : {RDATE}")
 print(f"  REPTMON/DAY  : {REPTMON}/{REPTDAY}  REPTYEAR: {REPTYEAR}  NOWK: {NOWK}")
@@ -178,7 +220,6 @@ print(f"  REPTMON/DAY  : {REPTMON}/{REPTDAY}  REPTYEAR: {REPTYEAR}  NOWK: {NOWK}
 INPUT_BTDTL_FILE    = INPUT_BTDTL_DIR    / f"btdtl{REPTYEAR}{REPTMON}{REPTDAY}.sas7bdat"
 INPUT_BTMAST_FILE   = INPUT_BTMAST_DIR   / f"btmast{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
 INPUT_COLLATER_FILE = INPUT_COLLATER_DIR / f"enrh_exdwh_ln_collater_d{REPTDAY}.sas7bdat"
-
 
 print(f"  Input BTDTL     : {INPUT_BTDTL_FILE}")
 print(f"  Input BTMAST    : {INPUT_BTMAST_FILE}")
@@ -769,5 +810,33 @@ with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
 
 print(f"\n  Output written : {OUTPUT_FILE}")
 print(f"  Total lines    : {len(report_lines):,}")
+
+# ============================================================================
+# STEP 13: SFTP TO DRR  (FTPBTR1C)
+# SFTP: DRR, FD-BNM REPORTING/PBB/BNM RPTG, EIWBTR1C<DD><MM>.TXT
+# ============================================================================
+def sftp_upload_to_drr(local_file: Path, remote_name: str) -> None:
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(DRR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            sftp.chdir(DRR_REMOTE_DIR)
+        except IOError:
+            sys.exit(f"Aborting: Remote DRR folder '{DRR_REMOTE_DIR}' not found")
+        print(f"  SFTP upload: {local_file.name} -> {DRR_REMOTE_DIR}/{remote_name}")
+        sftp.put(str(local_file), remote_name)
+        sftp.close()
+    finally:
+        ssh.close()
+    print("  DRR upload complete.")
+
+
+print("\nUploading report to DRR via SFTP...")
+sftp_upload_to_drr(OUTPUT_FILE, REMOTE_FILE)
 
 print("\nEIWBTR1C complete.")
