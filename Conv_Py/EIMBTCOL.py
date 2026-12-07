@@ -74,7 +74,7 @@ SUMBY subtotal lines, and PAGEBY-driven page breaks with title repeats.
 
 import gc
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date
 
 import duckdb
 import tempfile
@@ -168,11 +168,8 @@ REPTMON  = reptdate.strftime("%m")            # PUT(MONTH(REPTDATE),Z2.)
 REPTDAY  = reptdate.strftime("%d")            # PUT(DAY(REPTDATE),Z2.)
 RDATE    = reptdate.strftime("%d/%m/%y")      # PUT(REPTDATE,DDMMYY8.)
 
-# Generate time stamp
-report_date = date.today() - timedelta(days=1)
-ts = report_date.strftime("%y%m%d")
-
-OUTPUT_FILE = OUTPUT_DIR / f"EIMBTCOL_{ts}.txt"   # fixed-name catalogued dataset, no date token
+# Original DSN SAP.PBB.EIMBTCOL.TEXT has no date token -> static filename.
+OUTPUT_FILE = OUTPUT_DIR / f"EIMBTCOL_{REPTYEAR}{REPTMON}{REPTDAY}.txt"
 
 print(f"  RDATE        : {RDATE}")
 print(f"  REPTMON/NOWK : {REPTMON}/{NOWK}")
@@ -723,5 +720,9 @@ with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
 
 print(f"\n  Output written : {OUTPUT_FILE}")
 print(f"  Total lines    : {len(report_lines):,}")
+
+# SFTP (FTPBTCOL): every line of this job is commented out in the
+# original (cd TEXTFILE / cd FIN / PUT //SAP.PBB.EIMBTCOL.TEXT
+# EIMBTCOL%ODD.%OMM..TXT), so no transfer is performed.
 
 print("\nEIMBTCOL complete.")
