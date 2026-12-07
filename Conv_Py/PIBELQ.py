@@ -9,131 +9,36 @@ Called by EIIWKAPE.py via:
     from PIBELQ import build_elw1, prtel, prteli
 
 ============================================================================
-PHYSICAL INPUT DATASETS USED BY THIS MODULE
+INPUTS (all supplied by EIIWKAPE.py as temporary parquet paths, %INC style)
 ============================================================================
-1. BNMK REP2   (SAS libref BNMK -> SAP.PIBB.DKAPITI.SASDATA)
-   File     : rep2<REPTMON><NOWK>.sas7bdat
-   Path     : INPUT_BNMK_REP2_DIR
-   Used in  : prtel()  -> builds REP6 (RM MARKETABLE SECURITIES total,
-              BNMCODE forced to '4017100000000Y', filtered by ELDAY)
-              prteli() -> builds REP7 (same logic, DAYI)
-
-2. BNMK TBL1   (SAS libref BNMK -> SAP.PIBB.DKAPITI.SASDATA)
-   File     : tbl1<REPTMON><NOWK>.sas7bdat
-   Path     : INPUT_BNMK_TBL1_DIR
-   Used in  : prtel() / prteli() -> PMM dataset, filtered by ELDAY
-
-3. BNM ELW     (SAS libref BNM  -> SAP.PIBB.D&TOYYYY)
-   File     : elw<REPTMON><NOWK>.sas7bdat
-   Path     : INPUT_BNM_ELW_DIR
-   Used in  : build_elw1() -> primary ELW1 source (remap/split logic for
-              BNMCODEs 32199xx, 4411xxx/4414xxx/etc., 4019000000000Y)
-
-4. BNMB ELW    (SAS libref BNMB -> SAP.PBB.D&TOYYYY)
-   File     : elw<REPTMON><NOWK>.sas7bdat
-   Path     : INPUT_BNMB_ELW_DIR
-   Used in  : build_elw1() -> ELW2 override rows (BNMCODE='4929980000000Y'
-              AND BRANCH > 3000), unioned onto ELW1
+1. BNMK REP2 (rep2<REPTMON><NOWK>)  -> rep2_pq   (prtel / prteli)
+2. BNMK TBL1 (tbl1<REPTMON><NOWK>)  -> tbl1_pq   (prtel / prteli)
+3. BNM  ELW  (elw<REPTMON><NOWK>)   -> bnm_elw_pq  (build_elw1)
+4. BNMB ELW  (elw<REPTMON><NOWK>)   -> bnmb_elw_pq (build_elw1)
 
 ------------------------------------------------------------------------
 NON-FILE INPUT: EL / ELI ITEM CATALOGUE
 ------------------------------------------------------------------------
 DATA ELITEM in the original SAS is built from `PROC SORT DATA=EL` (in
-%PRTEL, days A-H) and `PROC SORT DATA=ELI` (in %PRTELI, day I). These are
-NOT physical BNM datasets in this job's JCL -- their column layout
-(BNMCODE, SIGN, FMTNAME, TYPE, IDX, DESC) is exactly PBBELF's
-EL_DEFINITIONS / ELI_DEFINITIONS tables, so they are sourced directly
-from the PBBELF format-library module rather than from a file:
+%PRTEL, days A-H) and `PROC SORT DATA=ELI` (in %PRTELI, day I). Their column
+layout (BNMCODE, SIGN, FMTNAME, TYPE, IDX, DESC) is exactly PBBELF's
+EL_DEFINITIONS / ELI_DEFINITIONS tables, so they are sourced from the PBBELF
+format-library module rather than from a file:
     from PBBELF import EL_DEFINITIONS, ELI_DEFINITIONS
 
 Dependency note (format functions):
     %INC PGM(PBBELF); loads the PBBELF format library into the SAS
     session. Aside from the EL_DEFINITIONS/ELI_DEFINITIONS data used
-    above, no PUT(var, <PBBELF-format>.) call (format_brchcd,
-    format_regnew, format_ctype, format_cacbrch, etc.) appears anywhere
-    in this program body, so those format functions are NOT imported.
+    above, no PUT(var, <PBBELF-format>.) call appears in this program body,
+    so the PBBELF format functions are NOT imported.
 """
 
-import gc
 from pathlib import Path
 
 import duckdb
-import pandas as pd
 import polars as pl
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 from PBBELF import EL_DEFINITIONS, ELI_DEFINITIONS
-
-# ============================================================================
-# PATH CONFIGURATION (each physical input kept independent)
-# ============================================================================
-# Production Path
-BASE_DIR    = Path("/dwh - KENA KONFEMKAN DULU KAT MANA")
-INPUT_BNMK_REP2_DIR = STG_DIR / "BNMK"              # bnmk_rep2
-INPUT_BNMK_TBL1_DIR = STG_DIR / "BNMK"              # bnmk_tbl1
-INPUT_BNM_ELW_DIR   = STG_DIR / "BNM"               # bnm_elw
-INPUT_BNMB_ELW_DIR  = STG_DIR / "BNMB"              # bnms_elw
-
-
-# # Testing Path
-# BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-# STG_DIR  = Path("/stgsrcsys/host/uat/AII/KAPE/EII")
-# INPUT_BNMK_REP2_DIR = STG_DIR / "BNMK"              # bnmk_rep2
-# INPUT_BNMK_TBL1_DIR = STG_DIR / "BNMK"              # bnmk_tbl1
-# INPUT_BNM_ELW_DIR   = STG_DIR / "BNM"               # bnm_elw
-# INPUT_BNMB_ELW_DIR  = STG_DIR / "BNMB"              # bnms_elw
-
-# # Parquet cache directory (shared with EIIWKAPE.py — same physical
-# # BNMK REP2 dataset is read by both programs for the same REPTMON/NOWK)
-# CACHE_DIR = BASE_DIR / "input" / "cache" / "EIIWKAPE"
-# CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-CHUNK_ROWS = 500_000
-
-# ============================================================================
-# HELPER: CACHE STAMP + STREAM .sas7bdat -> PARQUET
-# (identical pattern to EIBDLN1M.py: freshness check via mtime, PyArrow
-# ParquetWriter with schema locked on first chunk)
-# ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
-
-def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    
-    # Read the whole SAS file into a pandas DataFrame
-    try:
-        df = pd.read_sas(sas_path, encoding="latin1")
-    except Exception as e:
-        raise RuntimeError(f"Failed to read SAS file {sas_path}: {e}")
-    
-    # Convert to PyArrow Table (this preserves the schema even if df is empty)
-    table = pa.Table.from_pandas(df, preserve_index=False)
-    
-    # Write to Parquet
-    writer = pq.ParquetWriter(cache_path, table.schema, compression="snappy")
-    writer.write_table(table)
-    writer.close()
-    
-    print(f"  [{tag}] Done — {len(df):,} rows cached.")
-
-
-def _load_cached(sas_path: Path, tag: str) -> Path:
-    """Resolve <parent>_<stem>.parquet cache under CACHE_DIR, converting if stale."""
-    # Include directory name to avoid collisions (e.g., bnm_elw081.parquet vs bnmb_elw081.parquet)
-    cache_name = f"{sas_path.parent.name}_{sas_path.stem}.parquet"
-    cache_path = CACHE_DIR / cache_name
-    if _cache_is_fresh(sas_path, cache_path):
-        print(f"  [{tag}] Cache fresh — skipping conversion.")
-    else:
-        _sas_to_parquet(sas_path, cache_path, tag)
-    return cache_path
-
 
 # ============================================================================
 # ASA REPORT LINE HELPERS
@@ -228,38 +133,32 @@ def _el_catalogue(definitions: list) -> pl.DataFrame:
 # BUILD ELW1  (shared by prtel() per-day filter and prteli())
 # DATA ELW1; SET BNM.ELW&REPTMON&NOWK; ... ; DATA ELW2; SET BNMB.ELW...;
 # ============================================================================
-def build_elw1(reptmon: str, nowk: str, sdesc: str) -> pl.DataFrame:
+def build_elw1(sdesc: str, *, bnm_elw_pq: Path, bnmb_elw_pq: Path) -> pl.DataFrame:
     print("  Loading BNM ELW / BNMB ELW (build_elw1)...")
-
-    elw1_sas = INPUT_BNM_ELW_DIR / f"elw{reptmon}{nowk}.sas7bdat"
-    elw1_cache = _load_cached(elw1_sas, "BNM_ELW")
-
-    elw2_sas = INPUT_BNMB_ELW_DIR / f"elw{reptmon}{nowk}.sas7bdat"
-    elw2_cache = _load_cached(elw2_sas, "BNMB_ELW")
 
     con = duckdb.connect(database=":memory:")
     # elw2 = con.execute(f"""
     #     SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(BRANCH AS INTEGER) BRANCH,
     #            CAST(ELDAY AS VARCHAR) ELDAY, CAST(AMOUNT AS DOUBLE) AMOUNT
-    #     FROM read_parquet('{elw2_cache.as_posix()}')
+    #     FROM read_parquet('{bnmb_elw_pq.as_posix()}')
     #     WHERE BNMCODE = '4929980000000Y' AND BRANCH > 3000
     # """).pl()
     elw2 = con.execute(f"""
         SELECT CAST(BNMCODE AS VARCHAR) BNMCODE,
                CAST(ELDAY AS VARCHAR) ELDAY, CAST(AMOUNT AS DOUBLE) AMOUNT
-        FROM read_parquet('{elw2_cache.as_posix()}')
+        FROM read_parquet('{bnmb_elw_pq.as_posix()}')
         WHERE BNMCODE = '4929980000000Y'
     """).pl()
 
     # elw1_raw = con.execute(f"""
     #     SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(BRANCH AS INTEGER) BRANCH,
     #            CAST(ELDAY AS VARCHAR) ELDAY, CAST(AMOUNT AS DOUBLE) AMOUNT
-    #     FROM read_parquet('{elw1_cache.as_posix()}')
+    #     FROM read_parquet('{bnm_elw_pq.as_posix()}')
     # """).pl()
     elw1_raw = con.execute(f"""
         SELECT CAST(BNMCODE AS VARCHAR) BNMCODE,
                CAST(ELDAY AS VARCHAR) ELDAY, CAST(AMOUNT AS DOUBLE) AMOUNT
-        FROM read_parquet('{elw1_cache.as_posix()}')
+        FROM read_parquet('{bnm_elw_pq.as_posix()}')
     """).pl()
     con.close()
 
@@ -478,8 +377,9 @@ def _render_report_rest(df: pl.DataFrame) -> list[str]:
 # ============================================================================
 # PRTEL(I)  -- I in DAYA..DAYH
 # ============================================================================
-def prtel(day_code: str, *, reptmon: str, nowk: str, sdesc: str, rdate: str,
-          gold_df: pl.DataFrame, rep4_df: pl.DataFrame, elw1: pl.DataFrame) -> list[str]:
+def prtel(day_code: str, *, sdesc: str, rdate: str,
+          gold_df: pl.DataFrame, rep4_df: pl.DataFrame, elw1: pl.DataFrame,
+          rep2_pq: Path, tbl1_pq: Path) -> list[str]:
     print(f"  [PIBELQ] prtel({day_code})...")
 
     # DATA ELG; SET ELG.GOLD&REPTMON&NOWK; IF ELDAY="&I";
@@ -488,18 +388,12 @@ def prtel(day_code: str, *, reptmon: str, nowk: str, sdesc: str, rdate: str,
     elg = gold_df.filter(pl.col("ELDAY") == day_code)
 
     # DATA PMM; SET BNMK.TBL1&REPTMON&NOWK; IF ELDAY="&I";
-    tbl1_sas = INPUT_BNMK_TBL1_DIR / f"tbl1{reptmon}{nowk}.sas7bdat"
-    tbl1_cache = _load_cached(tbl1_sas, "BNMK_TBL1")
-
     # DATA REP6; SET BNMK.REP2&REPTMON&NOWK REP4; ... IF ELDAY="&I";
-    rep2_sas = INPUT_BNMK_REP2_DIR / f"rep2{reptmon}{nowk}.sas7bdat"
-    rep2_cache = _load_cached(rep2_sas, "BNMK_REP2")
-
     con = duckdb.connect(database=":memory:")
     pmm = con.execute(f"""
         SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(ELDAY AS VARCHAR) ELDAY,
                CAST(AMOUNT AS DOUBLE) AMOUNT
-        FROM read_parquet('{tbl1_cache.as_posix()}')
+        FROM read_parquet('{tbl1_pq.as_posix()}')
         WHERE ELDAY = '{day_code}'
     """).pl()
 
@@ -508,7 +402,7 @@ def prtel(day_code: str, *, reptmon: str, nowk: str, sdesc: str, rdate: str,
                CAST(UTREF AS VARCHAR) UTREF, CAST(ELDAY AS VARCHAR) ELDAY,
                CAST(AMOUNT AS DOUBLE) AMOUNT, CAST(NETAMT AS DOUBLE) NETAMT,
                CAST(COSTDED AS DOUBLE) COSTDED
-        FROM read_parquet('{rep2_cache.as_posix()}')
+        FROM read_parquet('{rep2_pq.as_posix()}')
     """).pl()
     con.close()
 
@@ -581,15 +475,10 @@ def prtel(day_code: str, *, reptmon: str, nowk: str, sdesc: str, rdate: str,
 # ============================================================================
 # PRTELI(I)  -- I = DAYI
 # ============================================================================
-def prteli(day_code: str, *, reptmon: str, nowk: str, rdate: str,
-           gold_df: pl.DataFrame, rep4_df: pl.DataFrame, elw1: pl.DataFrame) -> list[str]:
+def prteli(day_code: str, *, nowk: str, rdate: str,
+           gold_df: pl.DataFrame, rep4_df: pl.DataFrame, elw1: pl.DataFrame,
+           rep2_pq: Path, tbl1_pq: Path) -> list[str]:
     print(f"  [PIBELQ] prteli({day_code})...")
-
-    rep2_sas = INPUT_BNMK_REP2_DIR / f"rep2{reptmon}{nowk}.sas7bdat"
-    rep2_cache = _load_cached(rep2_sas, "BNMK_REP2")
-
-    tbl1_sas = INPUT_BNMK_TBL1_DIR / f"tbl1{reptmon}{nowk}.sas7bdat"
-    tbl1_cache = _load_cached(tbl1_sas, "BNMK_TBL1")
 
     con = duckdb.connect(database=":memory:")
     rep2_base = con.execute(f"""
@@ -597,13 +486,13 @@ def prteli(day_code: str, *, reptmon: str, nowk: str, rdate: str,
                CAST(UTREF AS VARCHAR) UTREF, CAST(ELDAY AS VARCHAR) ELDAY,
                CAST(AMOUNT AS DOUBLE) AMOUNT, CAST(NETAMT AS DOUBLE) NETAMT,
                CAST(COSTDED AS DOUBLE) COSTDED
-        FROM read_parquet('{rep2_cache.as_posix()}')
+        FROM read_parquet('{rep2_pq.as_posix()}')
     """).pl()
 
     pmm = con.execute(f"""
         SELECT CAST(BNMCODE AS VARCHAR) BNMCODE, CAST(ELDAY AS VARCHAR) ELDAY,
                CAST(AMOUNT AS DOUBLE) AMOUNT
-        FROM read_parquet('{tbl1_cache.as_posix()}')
+        FROM read_parquet('{tbl1_pq.as_posix()}')
         WHERE ELDAY = '{day_code}'
     """).pl()
     con.close()
