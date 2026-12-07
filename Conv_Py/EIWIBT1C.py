@@ -31,6 +31,7 @@ from typing import Optional
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -54,11 +55,65 @@ def get_batch_date(source_system_cd: str) -> date:
     return pd.Timestamp(hit.iloc[0]).date()
 
 
+SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+
+
+def get_sftp_info(host_desc: str):
+    """
+    Read one SFTP configuration row directly from the DWH control file
+    (ctl_dwh_sftp_info.sas7bdat) for the given HOST_DESC.
+
+    Returns (sftp_id, sftp_pw, host_ip, host_key).
+    """
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(
+            f"SFTP control file not found: {SFTP_CONTROL_FILE}"
+        )
+
+    ctl = pd.read_sas(str(SFTP_CONTROL_FILE), format="sas7bdat", encoding="latin1")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError(
+            "SFTP control file is missing columns: " + ", ".join(missing_columns)
+        )
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}"
+        )
+
+    row = rows.iloc[0]
+
+    # SAS character values can contain fixed-width padding.
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id = clean(row["SFTP_ID"])
+    sftp_pw = clean(row["SFTP_PW"])
+    host_ip = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (
+            ("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)
+        ) if not value
+    ]
+    if empty_values:
+        raise RuntimeError(
+            f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}"
+        )
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
+
 # ============================================================
 # REPORT DATE DERIVATION (replaces DATA _NULL_ SET BNM.REPTDATE / CALL SYMPUT)
 # ============================================================
-# REPTDATE  = get_batch_date(BATCH_SOURCE)
-REPTDATE  = date(2026, 6, 30)
+REPTDATE  = get_batch_date(BATCH_SOURCE)
+# REPTDATE  = date(2026, 6, 30)     # Testing date
 REPTYEAR  = REPTDATE.strftime("%y")      # YEAR2.
 REPTMON   = REPTDATE.strftime("%m")      # Z2.
 REPTDAY   = REPTDATE.strftime("%d")      # Z2.
@@ -74,7 +129,7 @@ NOWK = {8: "1", 15: "2", 22: "3"}.get(REPTDATE.day, "4")
 BASE_DIR      = Path("/dwh")
 IBTMAST_INPUT = BASE_DIR / "ibtrade"
 IBTDL_INPUT   = BASE_DIR / "ibtrad_d"
-OUTPUT_DIR    = Path("/host_pq/mis/output/BTRADE/report")
+OUTPUT_DIR    = Path("/host_pq/mis/output/report/EIWIBT1C")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # # Testing Path
@@ -87,6 +142,23 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # SAS: BNM.IBTMAST&REPTMON&NOWK  and  BNMDAILY.IBTDTL&REPTYEAR&REPTMON&REPTDAY
 IBTMAST_FILE = IBTMAST_INPUT / f"ibtmast{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
 IBTDTL_FILE  = IBTDL_INPUT   / f"ibtdtl{REPTYEAR}{REPTMON}{REPTDAY}.sas7bdat"
+
+# Static filename: original SAP.PIBB.EIWIBT1C.TEXT dataset name carries no date
+OUTPUT_FILE = OUTPUT_DIR / f"EIWIBT1C{REPTDAY}{REPTMON}.txt"
+
+# ------------------------------------------------------------
+# SFTP CONFIGURATION (DRR - Data Report Repository System)
+# From FTPIBT1C JCL (RUNSFTP step, DRR#SFTP):
+#   cd "FD-BNM REPORTING/PIBB/BNM RPTG"
+#   PUT //SAP.PIBB.EIWIBT1C.TEXT  EIWIBT1C%ODD.%OMM..TXT
+# ------------------------------------------------------------
+DRR_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in ctl_dwh_sftp_info
+DRR_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
+DRR_REMOTE_PREFIX = "EIWIBT1C"
+
+# Earlier FTP step (commented out in the original JCL): TEXTFILE\FIN directory
+# FIN_REMOTE_DIR = "TEXTFILE/FIN"
+# PUT //SAP.PIBB.EIWIBT1C.TEXT  EIWIBT1C%ODD.%OMM..TXT
 
 CHUNK_ROWS = 500_000
 TEMP_DIR   = None      # None = system temp; set a path if default temp is too small
@@ -651,6 +723,61 @@ def write_report(output_path: Path, all_lines: list[tuple[str, str]]) -> None:
 
 
 # ============================================================
+# SFTP UPLOAD TO DRR
+# ============================================================
+def drr_remote_filename() -> str:
+    """EIWIBT1C%ODD.%OMM..TXT -> EIWIBT1C + DD + MM + .TXT
+    (day and month taken from the SAS batch date, REPTDAY / REPTMON)."""
+    return f"{DRR_REMOTE_PREFIX}{REPTDAY}{REPTMON}.TXT"
+
+
+def sftp_upload_to_drr(local_path: Path, remote_name: str) -> None:
+    """Upload the report text file to the DRR server.
+
+    Equivalent of the JCL RUNSFTP step (lzopts notrim, mode=text): the file is
+    already written as fixed 150-byte records, so it is uploaded as-is and
+    trailing blanks are preserved.
+    """
+    if not local_path.exists():
+        raise FileNotFoundError(f"Output file to upload not found: {local_path}")
+
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(DRR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    # HOST_KEY in ctl_dwh_sftp_info is blank for the DRR row, so host-key
+    # pinning is not possible; the missing-key policy is auto-add.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw, timeout=30)
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            try:
+                sftp.chdir(DRR_REMOTE_DIR)
+            except IOError:
+                raise RuntimeError(
+                    f"Remote DRR folder '{DRR_REMOTE_DIR}' not found"
+                )
+
+            print(f"  SFTP upload: {local_path.name} -> {DRR_REMOTE_DIR}/{remote_name}")
+            sftp.put(str(local_path), remote_name)
+
+            local_size = local_path.stat().st_size
+            remote_size = sftp.stat(remote_name).st_size
+            if remote_size != local_size:
+                raise RuntimeError(
+                    f"Upload size mismatch for {remote_name}: "
+                    f"local={local_size}, remote={remote_size}"
+                )
+        finally:
+            sftp.close()
+    finally:
+        ssh.close()
+    print("  DRR upload complete.")
+
+
+# ============================================================
 # MAIN
 # ============================================================
 def main() -> None:
@@ -710,14 +837,18 @@ def main() -> None:
 
     all_lines = report1_lines + grand_total_lines + report2_lines + report3_lines
 
-    # Static filename: original SAP.PIBB.EIWIBT1C.TEXT dataset name
-    output_path = OUTPUT_DIR / "EIWIBT1C_test.txt"
+    # Filename: original SAP.PIBB.EIWIBT1C.TEXT dataset name
+    output_path = OUTPUT_FILE
     write_report(output_path, all_lines)
 
     print(f"Output written to: {output_path}")
     # print()
     # for ctrl, text in all_lines:
     #     print(text)
+
+    # FTPIBT1C: send SAP.PIBB.EIWIBT1C.TEXT to DRR
+    print("\nUploading report to DRR via SFTP...")
+    sftp_upload_to_drr(output_path, drr_remote_filename())
 
 if __name__ == "__main__":
     main()
