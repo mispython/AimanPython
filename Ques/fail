@@ -59,7 +59,7 @@ SDESC   = "PUBLIC BANK BERHAD"
 
 
 
-============================
+============================ EIIWREXL
 
 import sys
 import tempfile
@@ -134,3 +134,84 @@ REPTMON  = f"{_data_date.month:02d}"       # month of the dataset
 REPTYEAR = _data_date.strftime("%y")       # year of the dataset
 REPTWEEK = NOWK
 REPTDT   = REPTDATE.strftime("%d%m%y")     # PUT(REPTDATE,DDMMYYN6.)
+
+
+
+
+============================ EIMBTCOL / EIWIBT1C / EIWBTR1C
+
+import calendar
+import gc
+import sys
+
+
+
+
+import calendar
+import gc
+import sys
+from pathlib import Path
+
+
+
+
+import calendar
+import gc
+import sys
+import tempfile
+
+
+
+
+PROGRAM_NAME   = "EIWBTR1C"        # "EIMBTCOL" / "EIWIBT1C" in the other two files
+
+# ----------------------------------------------------------------------------
+# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
+#   ONLY(022) LAST(001) DAY(DAY) MONTH  -> 22nd and last day of every month
+# ----------------------------------------------------------------------------
+SCHEDULED_DAYS   = {22}
+RUN_ON_MONTH_END = True
+
+
+
+
+# ============================================================================
+# HELPER: SCHEDULE CHECK (report-date driven)
+# ============================================================================
+def is_scheduled_run(report_date: date) -> bool:
+    """True on the 22nd (week 3) and on the last day of the month (week 4)."""
+    last_day = calendar.monthrange(report_date.year, report_date.month)[1]
+    return (
+        report_date.day in SCHEDULED_DAYS
+        or (RUN_ON_MONTH_END and report_date.day == last_day)
+    )
+
+
+
+
+reptdate = get_batch_date(BATCH_SOURCE)       # SOURCE_SYSTEM_CD = 'SAS'
+
+if not is_scheduled_run(reptdate):
+    print(f"{PROGRAM_NAME}: report date {reptdate:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    sys.exit(0)
+
+REPTYEAR = reptdate.strftime("%y")            # PUT(REPTDATE,YEAR2.)
+
+
+
+
+REPTDATE  = get_batch_date(BATCH_SOURCE)
+# REPTDATE  = date(2026, 6, 30)     # Testing date
+
+if not is_scheduled_run(REPTDATE):
+    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    sys.exit(0)
+
+REPTYEAR  = REPTDATE.strftime("%y")      # YEAR2.
+
+
+
+
+.unique(subset=["ACCTNO"], keep="first", maintain_order=True)
