@@ -8,128 +8,78 @@ Original job : EIIWREXL
   DELETE step (SAP.PIBB.REXL.TEXT DISP=(MOD,DELETE,DELETE))
       -> handled by opening OUTPUT_FILE in 'w' mode (truncate/recreate)
   %INC PGM(DALWPBBD) / %INC PGM(FALWPBBD)
-      -> module imports below (trigger their module-level execution)
-  DATA _NULL_ extract step (SET SAVG CURN FDWKLY(RENAME=...) END=LAST)
-      -> Steps 1-2 below
-  SFTP01 DD + RUNSFTP job step
-      -> Step 3 below (paramiko upload)
+      -> build_savg_curn_dept() / build_fdwkly_uma() function calls; this
+         program owns every input, converts it to a temporary Parquet file
+         and passes the Parquet paths into the two %INC programs.
+  DATA _NULL_ extract step -> Steps 1-2 below
+  SFTP01 DD + RUNSFTP job step -> Step 3 below (paramiko upload to DRR)
 
-Dependency (chained %INC programs):
-    %INC PGM(DALWPBBD);  -> already converted as DALWPBBD.py
-        from DALWPBBD import BNM_SAVG, BNM_CURN   (module import — see
-        Step 1; DALWPBBD.BNM_DEPT is built there but not referenced here)
-    %INC PGM(FALWPBBD);  -> already converted as FALWPBBD.py
-        from FALWPBBD import BNM_FDWKLY           (module import — see
-        Step 1; FALWPBBD.BNM_UMA is built there but not referenced here)
-
-Dependency note (PBBDPFMT):
-    DALWPBBD.py / FALWPBBD.py each %INC PGM(PBBDPFMT) for their own
-    format calls (SACUSTCD/STATECD/... and FDPROD/FDDENOM/...). This
-    program (EIIWREXL) does not call any PBBDPFMT format directly, so
-    PBBDPFMT is not imported here.
-
-============================================================================
-PHYSICAL INPUT DATASETS USED BY THIS PROGRAM
-============================================================================
-This program has NO physical .sas7bdat inputs of its own. All source data
-is obtained indirectly through the two %INC'd programs listed above:
-    - DALWPBBD.py physically reads DEPOSIT.SAVING, DEPOSIT.CURRENT, and
-      CISDP.DEPOSIT (see DALWPBBD.py module docstring items 1-3).
-    - FALWPBBD.py physically reads FD.FD and DEPOSIT.UMA (see
-      FALWPBBD.py module docstring items 1-2).
-Importing DALWPBBD / FALWPBBD below triggers those physical reads.
-
-------------------------------------------------------------------------
-NON-FILE / DERIVED / TEMPORARY DATA USED BY THIS PROGRAM
-------------------------------------------------------------------------
-- DALWPBBD.BNM_SAVG, DALWPBBD.BNM_CURN, FALWPBBD.BNM_FDWKLY : in-memory
-  polars DataFrames produced as a side effect of importing the two
-  dependency modules (see their own docstrings for "NON-FILE / DERIVED /
-  TEMPORARY OUTPUTS"). This program reads them directly rather than via
-  their persisted Parquet cache, since both modules are imported
-  in-process (mirrors SAS %INC PGM() sharing work-library datasets across
-  %INC'd code within the same job step).
-- `combined` (Step 1) : the unioned/filtered SAVG+CURN+FDWKLY(renamed)
-  working set, built here only, not written to disk — equivalent of the
-  anonymous SET-statement working set in the original DATA _NULL_ step.
-
-REPTDATE.py / no reptdate.parquet:
-  DEPOSIT.REPTDATE has no physical Parquet/SAS equivalent in this
-  project; REPTDATE/REPTMON/NOWK are derived from REPTDATE.py's
-  get_reptdate_values() using the same exact-match SELECT(DAY(REPTDATE))
-  logic (WHEN 8/15/22/OTHERWISE) as DALWPBBD.py / FALWPBBD.py, since all
-  three programs share these macro variables within the same job step.
+Inputs (all .sas7bdat, converted to temporary Parquet, deleted after use):
+  PIBB (ENTITY_CD = 'PIBB') : intg_dp_acct_saving, intg_dp_acct_current,
+                              intg_dp_acct_uma, enrh_dp_fd_cert (restricted
+                              to PIBB accounts via intg_dp_acct_fd)
+  No ENTITY_CD              : CISDP
+Report date : ctl_dwh_batch_dttm.sas7bdat, SOURCE_SYSTEM_CD = 'SAS'
+SFTP info   : ctl_dwh_sftp_info.sas7bdat
 """
 
+import tempfile
+from datetime import date
 from pathlib import Path
 
-import polars as pl
+import duckdb
+import pandas as pd
 import paramiko
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
-
-# Triggers module-level execution of the %INC'd programs, exposing their
-# BNM_* DataFrames — mirrors EIIWREXL's %INC PGM(DALWPBBD) / %INC PGM(FALWPBBD).
-import DALWPBBD
-import FALWPBBD
-
-# HOST_DESC lookup against ctl_dwh_sftp_info.sas7bdat is not yet confirmed
-# for this DRR destination (same situation as EIIWKAPE.py Step 13), so the
-# import is kept but the actual transfer call is guarded in a try/except
-# below rather than assumed to succeed silently.
-from EDW_TRANSFORMATION import get_sftp_info
+from DALWPBBD import build_savg_curn_dept
+from FALWPBBD import build_fdwkly_uma
 
 # ============================================================================
-# PATH CONFIGURATION
+# CONTROL FILE CONFIGURATION
 # ============================================================================
-# Production Path
-BASE_DIR            = Path("/sas/deposit/dwh")
-
-# Saving / Current / Uma: single PBB-version files containing BOTH entities,
-# discriminated by ENTITY_CD.
-INPUT_SAVING_FILE   = BASE_DIR / "integration" / f"intg_dp_acct_saving_d{REPTDAY}.sas7bdat"
-INPUT_CURRENT_FILE  = BASE_DIR / "integration" / f"intg_dp_acct_current_d{REPTDAY}.sas7bdat"
-INPUT_UMA_FILE      = BASE_DIR / "integration" / f"intg_dp_acct_uma_d{REPTDAY}.sas7bdat"
-
-# FD: cert-level (no ENTITY_CD) + account-level (has ACCTNO + ENTITY_CD).
-INPUT_FD_CERT_FILE  = BASE_DIR / "enrichment"  / f"enrh_dp_fd_cert_d{REPTDAY}.sas7bdat"
-INPUT_FD_ACCT_FILE  = BASE_DIR / "integration" / f"intg_dp_acct_fd_d{REPTDAY}.sas7bdat"
-
-# Shared PBB files (unchanged).
-INPUT_CISDP_FILE    = Path("/dwh/rs_cis") / f"cisr1ca{REPTMON}{REPTWEEK}{REPTYEAR}.sas7bdat"
-
-# # Testing Path
-# BASE_DIR   = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-# OUTPUT_DIR = BASE_DIR / "output" / "EIIWREXL"
-# OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+CTL_SFTP_INFO  = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+BATCH_SOURCE   = "SAS"      # SOURCE_SYSTEM_CD used for the report date
 
 # SFTP target — mirrors JCL: cd "FD-BNM REPORTING/PIBB/BNM RPTG"
+SFTP_HOST_DESC  = "Data Report Repository (DRR)"   # HOST_DESC in ctl_dwh_sftp_info
+SFTP_PORT       = 22
 SFTP_REMOTE_DIR = "FD-BNM REPORTING/PIBB/BNM RPTG"
 
-# HOST_DESC key for the DRR host is unconfirmed against
-# ctl_dwh_sftp_info.sas7bdat (same open item as EIIWKAPE.py / EIWFRMCR).
-HOST_DESC = "DRR"
 
-LRECL = 1000   # RECFM=FB, LRECL=1000 -> each output line padded to 1000 chars
-DLM   = chr(0x05)   # SAS '05'X delimiter
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
 
-CUSTCD_NON_RESIDENT = [
-    "80", "81", "82", "83", "84", "85", "86", "87", "88", "89",
-    "90", "91", "92", "95", "96", "98", "99",
-]
-PRODCD_ELIGIBLE = ["42132", "42199"]
 
-BNMCODE = "4929980000000Y"
+def get_sftp_info(host_desc: str) -> dict:
+    """Read SFTP_ID / SFTP_PW / HOST_IP for the given HOST_DESC from the control file."""
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), encoding="latin1")
+    for col in ["SFTP_ID", "SFTP_PW", "HOST_IP", "HOST_DESC"]:
+        ctl[col] = ctl[col].astype(str).str.strip()
+    hit = ctl.loc[ctl["HOST_DESC"] == host_desc]
+    if hit.empty:
+        raise ValueError(f"HOST_DESC '{host_desc}' not found in {CTL_SFTP_INFO}")
+    row = hit.iloc[0]
+    return {"HOST": row["HOST_IP"], "USER": row["SFTP_ID"], "PASSWORD": row["SFTP_PW"]}
+
 
 # ============================================================================
-# STEP 0: REPORT DATE / WEEK NUMBER
+# REPORT DATE / WEEK NUMBER
 # DATA REPTDATE; SET DEPOSIT.REPTDATE; SELECT(DAY(REPTDATE)) ...
-# (no physical file — see module docstring)
+# (REPTDATE now comes from the SAS batch date in the control file)
 # ============================================================================
 print("Step 0: Deriving report date / week number...")
 
-_reptdate_values = get_reptdate_values()
-REPTDATE = _reptdate_values.reptdate
+REPTDATE = get_batch_date(BATCH_SOURCE)
 
 _day = REPTDATE.day
 if _day == 8:
@@ -141,17 +91,187 @@ elif _day == 22:
 else:
     NOWK = "4"
 
-REPTMON = f"{REPTDATE.month:02d}"          # PUT(MONTH(REPTDATE),Z2.)
-REPTDT  = REPTDATE.strftime("%d%m%y")      # PUT(REPTDATE,DDMMYYN6.)
-RDATE   = REPTDATE.strftime("%y%m%d")
+REPTDAY  = f"{REPTDATE.day:02d}"           # DD token in input filenames
+REPTMON  = f"{REPTDATE.month:02d}"         # PUT(MONTH(REPTDATE),Z2.)
+REPTYEAR = REPTDATE.strftime("%y")         # PUT(REPTDATE,YEAR2.)
+REPTWEEK = NOWK
+REPTDT   = REPTDATE.strftime("%d%m%y")     # PUT(REPTDATE,DDMMYYN6.)
 
 print(f"  REPTDATE : {REPTDATE}")
 print(f"  REPTMON  : {REPTMON}")
 print(f"  NOWK     : {NOWK}")
 print(f"  REPTDT   : {REPTDT}")
 
-OUTPUT_FILE = OUTPUT_DIR / f"EIIWREXL_report_{RDATE}.txt"
-REMOTE_FILENAME = f"REXL_49299_{REPTDT}.xls"
+# ============================================================================
+# PATH CONFIGURATION
+# ============================================================================
+# Production Path
+BASE_DIR   = Path("/sas/deposit/dwh")
+OUTPUT_DIR = Path("/host_pq/mis/output/report/EIIWREXL")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Saving / Current / Uma: single PBB-version files containing BOTH entities,
+# discriminated by ENTITY_CD (PIBB filter applied below).
+INPUT_SAVING_FILE   = BASE_DIR / "integration" / f"intg_dp_acct_saving_d{REPTDAY}.sas7bdat"
+INPUT_CURRENT_FILE  = BASE_DIR / "integration" / f"intg_dp_acct_current_d{REPTDAY}.sas7bdat"
+INPUT_UMA_FILE      = BASE_DIR / "integration" / f"intg_dp_acct_uma_d{REPTDAY}.sas7bdat"
+
+# FD: cert-level (no ENTITY_CD) + account-level (has ACCTNO + ENTITY_CD).
+INPUT_FD_CERT_FILE  = BASE_DIR / "enrichment"  / f"enrh_dp_fd_cert_d{REPTDAY}.sas7bdat"
+INPUT_FD_ACCT_FILE  = BASE_DIR / "integration" / f"intg_dp_acct_fd_d{REPTDAY}.sas7bdat"
+
+# Shared PBB file (no ENTITY_CD -> not filtered).
+INPUT_CISDP_FILE    = Path("/dwh/rs_cis") / f"cisr1ca{REPTMON}{REPTWEEK}{REPTYEAR}.sas7bdat"
+
+# # Testing Path
+# BASE_DIR   = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
+# OUTPUT_DIR = BASE_DIR / "output" / "EIIWREXL"
+# OUTPUT_DIR.mkdir(parents=True, exist_ok=True
+
+# Output: REXL_49299_ddmmyy.XLS (same name locally and on the DRR host)
+REMOTE_FILENAME = f"REXL_49299_{REPTDT}.XLS"
+OUTPUT_FILE     = OUTPUT_DIR / REMOTE_FILENAME
+
+CHUNK_ROWS = 500_000
+TEMP_DIR   = None   # None = system temp; set a path if the default temp area is too small
+
+LRECL = 1000        # RECFM=FB, LRECL=1000 -> each output line padded to 1000 chars
+DLM   = chr(0x05)   # SAS '05'X delimiter
+
+CUSTCD_NON_RESIDENT = [
+    "80", "81", "82", "83", "84", "85", "86", "87", "88", "89",
+    "90", "91", "92", "95", "96", "98", "99",
+]
+PRODCD_ELIGIBLE = ["42132", "42199"]
+
+BNMCODE = "4929980000000Y"
+
+# ============================================================================
+# INPUT CONVERSION  (.sas7bdat -> temporary Parquet; temp folder is deleted
+# automatically, so no cache is kept)
+# ============================================================================
+def sas_to_parquet(src: Path, dst: Path, chunk_rows: int = CHUNK_ROWS) -> None:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk."""
+    writer, schema = None, None
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            # Force text columns to string so an all-null first chunk doesn't lock a null type
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+def _filter_pibb(src_parquet: Path, dst_parquet: Path) -> None:
+    """Keep only ENTITY_CD = 'PIBB' rows (NULL ENTITY_CD is not PIBB)."""
+    con = duckdb.connect()
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT *
+                FROM read_parquet('{src_parquet.as_posix()}')
+                WHERE TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) = 'PIBB'
+            ) TO '{dst_parquet.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)
+        """)
+    finally:
+        con.close()
+
+
+def _filter_fd_cert_pibb(cert_parquet: Path, acct_parquet: Path, dst_parquet: Path) -> None:
+    """
+    Cert-level FD (enrh_dp_fd_cert) has no ENTITY_CD and no NAME. Join it to the
+    account-level FD file (intg_dp_acct_fd) on ACCTNO, keep only PIBB accounts
+    (ENTITY_CD = 'PIBB'), take NAME from the account level, and rename the cert-level
+    columns back to the SAS names FALWPBBD expects.
+
+    The account-level side is reduced to one row per ACCTNO first, so a certificate
+    can never be duplicated by repeated account-level rows.
+    """
+    con = duckdb.connect()
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT
+                    c.BRANCH_CD        AS BRANCH,
+                    c.ACCT_NUM         AS ACCTNO,
+                    c.CUSTOMER_CD      AS CUSTCD,
+                    a.NAME             AS NAME,
+                    c.ACCOUNT_TYPE_CD  AS ACCTTYPE,
+                    c.OPEN_IND         AS OPENIND,
+                    c.CURR_BAL         AS CURBAL,
+                    c.INT_PAYABLE      AS INTPAY,
+                    c.TERM             AS TERM,
+                    c.INT_PLAN         AS INTPLAN,
+                    c.MATURE_DT        AS MATDATE,
+                    c.PURPOSE_CD       AS PURPOSE
+                FROM read_parquet('{cert_parquet.as_posix()}') AS c
+                INNER JOIN (
+                    SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
+                           MIN(CAST(NAME AS VARCHAR)) AS NAME
+                    FROM read_parquet('{acct_parquet.as_posix()}')
+                    WHERE TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) = 'PIBB'
+                    GROUP BY CAST(ACCTNO AS BIGINT)
+                ) AS a
+                  ON CAST(c.ACCT_NUM AS BIGINT) = a.ACCTNO
+            ) TO '{dst_parquet.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)
+        """)
+    finally:
+        con.close()
+
+
+def _convert_pibb(src: Path, tmp: Path, tag: str) -> Path:
+    """sas7bdat -> temp Parquet -> ENTITY_CD = 'PIBB' Parquet (raw copy removed)."""
+    raw = tmp / f"{tag}_raw.parquet"
+    out = tmp / f"{tag}.parquet"
+    print(f"  [{tag}] Converting {src.name} ...")
+    sas_to_parquet(src, raw)
+    _filter_pibb(raw, out)
+    raw.unlink()
+    return out
+
+
+def load_bnm_frames() -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """
+    Converts every input to temporary Parquet, passes the Parquet paths into
+    DALWPBBD / FALWPBBD, and returns (BNM_SAVG, BNM_CURN, BNM_FDWKLY).
+    The temporary folder is removed on exit; the returned frames are in memory.
+    """
+    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp_dir:
+        tmp = Path(tmp_dir)
+
+        saving_pq  = _convert_pibb(INPUT_SAVING_FILE,  tmp, "saving")
+        current_pq = _convert_pibb(INPUT_CURRENT_FILE, tmp, "current")
+        uma_pq     = _convert_pibb(INPUT_UMA_FILE,     tmp, "uma")
+
+        # FD: cert-level restricted to PIBB accounts through the account-level file
+        print(f"  [fd] Converting {INPUT_FD_CERT_FILE.name} + {INPUT_FD_ACCT_FILE.name} ...")
+        fd_cert_raw = tmp / "fd_cert_raw.parquet"
+        fd_acct_raw = tmp / "fd_acct_raw.parquet"
+        fd_pq       = tmp / "fd.parquet"
+        sas_to_parquet(INPUT_FD_CERT_FILE, fd_cert_raw)
+        sas_to_parquet(INPUT_FD_ACCT_FILE, fd_acct_raw)
+        _filter_fd_cert_pibb(fd_cert_raw, fd_acct_raw, fd_pq)
+        fd_cert_raw.unlink()
+        fd_acct_raw.unlink()
+
+        # CISDP: no ENTITY_CD column -> not filtered
+        print(f"  [cisdp] Converting {INPUT_CISDP_FILE.name} ...")
+        cisdp_pq = tmp / "cisdp.parquet"
+        sas_to_parquet(INPUT_CISDP_FILE, cisdp_pq)
+
+        # %INC PGM(DALWPBBD) / %INC PGM(FALWPBBD)
+        bnm_savg, bnm_curn, _bnm_dept = build_savg_curn_dept(saving_pq, current_pq, cisdp_pq)
+        bnm_fdwkly, _bnm_uma          = build_fdwkly_uma(fd_pq, uma_pq)
+
+    return bnm_savg, bnm_curn, bnm_fdwkly
 
 
 # ============================================================================
@@ -160,19 +280,20 @@ REMOTE_FILENAME = f"REXL_49299_{REPTDT}.xls"
 #     BNM.FDWKLY(RENAME=(INTPAY=INTPAYBL CUSTCODE=CUSTCD BIC=PRODCD
 #                        ACCTTYPE=PRODUCT)) END=LAST;
 # WHERE PRODCD IN ('42132','42199') & CUSTCD IN (...) & INTPAYBL NOT IN (.,0);
-# (inputs sourced from DALWPBBD.BNM_SAVG / DALWPBBD.BNM_CURN /
-#  FALWPBBD.BNM_FDWKLY — see module docstring)
+# (inputs sourced from DALWPBBD / FALWPBBD, fed with PIBB-filtered Parquet)
 # ============================================================================
 print("\nStep 1: Combining SAVG / CURN / FDWKLY (renamed) and filtering...")
 
-_savg = DALWPBBD.BNM_SAVG.select(
+BNM_SAVG, BNM_CURN, BNM_FDWKLY = load_bnm_frames()
+
+_savg = BNM_SAVG.select(
     ["BRANCH", "ACCTNO", "CUSTCD", "PRODCD", "NAME", "PRODUCT", "INTPAYBL"]
 )
-_curn = DALWPBBD.BNM_CURN.select(
+_curn = BNM_CURN.select(
     ["BRANCH", "ACCTNO", "CUSTCD", "PRODCD", "NAME", "PRODUCT", "INTPAYBL"]
 )
 # RENAME=(INTPAY=INTPAYBL CUSTCODE=CUSTCD BIC=PRODCD ACCTTYPE=PRODUCT)
-_fdwkly = FALWPBBD.BNM_FDWKLY.select([
+_fdwkly = BNM_FDWKLY.select([
     "BRANCH", "ACCTNO",
     pl.col("CUSTCODE").alias("CUSTCD"),
     pl.col("BIC").alias("PRODCD"),
@@ -277,24 +398,24 @@ print(f"  Grand total (SPTF): {_comma_fmt(GRAND_TOTAL)}")
 # DATA _NULL_; FILE SFTP01; PUT @1 "PUT //SAP.PIBB.REXL.TEXT  REXL_49299_&REPTDT..XLS";
 # RUNSFTP job step: cd "FD-BNM REPORTING/PIBB/BNM RPTG"
 # ============================================================================
-# print("\nStep 3: Uploading via SFTP...")
+def sftp_upload(local_file: Path, remote_dir: str, remote_name: str) -> None:
+    """Upload local_file to remote_dir/remote_name on the DRR host (info from ctl_dwh_sftp_info)."""
+    info = get_sftp_info(SFTP_HOST_DESC)
+    transport = paramiko.Transport((info["HOST"], SFTP_PORT))
+    try:
+        transport.connect(username=info["USER"], password=info["PASSWORD"])
+        sftp = paramiko.SFTPClient.from_transport(transport)
+        try:
+            sftp.chdir(remote_dir)                       # cd "FD-BNM REPORTING/PIBB/BNM RPTG"
+            sftp.put(str(local_file), remote_name)       # PUT ... REXL_49299_ddmmyy.XLS
+        finally:
+            sftp.close()
+    finally:
+        transport.close()
 
-# try:
-#     sftp_info = get_sftp_info(HOST_DESC)
-#     transport = paramiko.Transport((sftp_info["HOST"], sftp_info.get("PORT", 22)))
-#     transport.connect(username=sftp_info["USER"], password=sftp_info["PASSWORD"])
-#     sftp = paramiko.SFTPClient.from_transport(transport)
 
-#     remote_path = f"{SFTP_REMOTE_DIR}/{REMOTE_FILENAME}"
-#     sftp.put(str(OUTPUT_FILE), remote_path)
-
-#     sftp.close()
-#     transport.close()
-#     print(f"  Uploaded {OUTPUT_FILE.name} -> {remote_path}")
-# except Exception as e:
-#     print(f"  SFTP upload failed: {e}")
-#     print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
-#     print(f"  Remote name : {REMOTE_FILENAME}")
-#     print("  (HOST_DESC key unconfirmed against ctl_dwh_sftp_info.sas7bdat)")
+print("\nStep 3: Uploading via SFTP...")
+sftp_upload(OUTPUT_FILE, SFTP_REMOTE_DIR, REMOTE_FILENAME)
+print(f"  Uploaded {OUTPUT_FILE.name} -> {SFTP_REMOTE_DIR}/{REMOTE_FILENAME}")
 
 print("\nEIIWREXL complete.")
