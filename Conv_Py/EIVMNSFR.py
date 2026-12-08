@@ -17,10 +17,73 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from datetime import date, datetime, timedelta
 
+import paramiko
+import pandas as pd
 import polars as pl
+from openpyxl import Workbook
+from openpyxl.styles import Font
 
-from REPTDATE import get_monthly_reptdate_values
+# ============================================================================
+# CONTROL FILE CONFIGURATION
+# ============================================================================
+CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+BATCH_SOURCE   = "PIVB_GL"          # SOURCE_SYSTEM_CD used for this program
+
+
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+# ============================================================================
+# SFTP CONFIGURATION  (replaces JCL steps SFTPFL / RUNSFTP - COZBATCH)
+# ============================================================================
+SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+LCR_HOST_DESC     = "PIVB LCR File Server"     # JCL: sas2finlcr@192.168.56.10
+REMOTE_EXT        = ".XLS"                     # original remote name: NSFR_&RPTDT._MTH.XLS
+
+
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row directly from the DWH control file."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl = pd.read_sas(SFTP_CONTROL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError("SFTP control file is missing columns: " + ", ".join(missing_columns))
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}")
+
+    row = rows.iloc[0]
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id = clean(row["SFTP_ID"])
+    sftp_pw = clean(row["SFTP_PW"])
+    host_ip = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip))
+        if not value
+    ]
+    if empty_values:
+        raise RuntimeError(f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}")
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
 
 # ----------------------------------------------------------------------------
 # %INC PGM(PBBELF,PBLCRFMT);  -- session-level include in the original SAS.
@@ -38,8 +101,8 @@ from REPTDATE import get_monthly_reptdate_values
 # ============================================================================
 # Production Path
 BASE_DIR    = Path("/host_pq/mis")
-INPUT_DIR   = BASE_DIR / "input" / "pivb"
-OUTPUT_DIR  = BASE_DIR / "output" / "pivb" / "report"
+INPUT_DIR   = BASE_DIR / "input" / "textfile" / "EIVMNSFR"
+OUTPUT_DIR  = BASE_DIR / "output/report/EIVMNSFR"
 
 # # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
@@ -51,9 +114,10 @@ OUTPUT_DIR  = BASE_DIR / "output" / "pivb" / "report"
 TEMPLATE_FILE   = INPUT_DIR / "NSFR_TEMPLATE.txt"
 EQUA_DIR        = INPUT_DIR / "EQNSF_MTHEND.txt"
 GLPIVB_DIR      = INPUT_DIR / "MTHEND_LCR.txt"
-MNL1_DIR        = INPUT_DIR / "MNL_NSFR_MTHEND.txt"
+MNL1_DIR        = INPUT_DIR / "MNL_NSFR_LCR.txt"
 
-DLM = "\x05"  # SAS: DLM='05'X
+LRECL = 2000
+DLM = "\t"   # SAS DLM='05'X is X'05' = TAB on EBCDIC; after the mainframe text transfer it is a tab
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -63,151 +127,26 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # tag; item = 4-digit BNM item code, bucket = 1/2/3 maturity bucket.
 # ============================================================================
 NSFRCD_FMT: dict[str, str] = {
-    # === ITEM 6: Tier 1 and Tier 2 capital ===
     "S-SHARE": "0006_3",
-    
-    # === ITEM 11: Less stable deposits ===
-    # (Will be populated from MNL or EQ)
-    
-    # === ITEM 13: Unsecured funding from non-financial corporates ===
-    # "S-STD R/NR": "0076_1",        
-    # "S-SUNDEBT": "0076_1",         
-    # "S-SUNDEBTREC": "0076_1",              
-    "S-ACCEXP": "0076_3",          
-    "S-AFRECADV": "0076_3",        
-    "S-ALLW COMM": "0076_3",       
-    "S-LEASE ROUA": "0076_3",      
-    "S-LOANCONTRO": "0076_3",     
-    "S-PBS PAYB": "0076_3",        
-    "S-PROVCLGFEE": "0076_3",      
-    "S-PROVOTH": "0076_3",         
-    "S-PROVTAX(C)": "0076_3",      
-    "S-SUNCRE": "0076_3",         
-    "S-SUNCRE KAP": "0076_3",      
-    
-    # # === ITEM 25: Unsecured funding from sovereigns/PSEs/MDBs/NDBs ===
-    # # "S-REVCRE": "0025_1",          
-    # "S-REVREAFMGS": "0025_1",      
-    # "S-REVREPBNM1": "0025_1",      
-    # "S-REVREPBNM2": "0025_1",       
-    # "S-REVREPOBNM": "0025_1",       
-    # "S-REVREPOHFT": "0025_1",       
-    # "S-REVREPOMGI": "0025_1",       
-    # "S-REVREPOMGS": "0025_1",       
-    # "S-REVRES": "0025_1",           
-    
-    # # === ITEM 32: Unsecured funding from other legal entities ===
-    # "S-CURPNL": "0032_1",          
-    # "S-ACCDEPNO/E": "0032_1",      
-    # "S-ACCDEPRENO": "0032_1",      
-    # "S-DEPNCOPMSW": "0032_1",      
-    # "S-AFS UN-ISL": "0032_1",      
-    # "S-CL CTL CR": "0032_1",       
-    # "S-GUARANTEE": "0032_1",       
-    # "S-REMI FD 30": "0032_1",       
-    # "S-REMI FD 32": "0032_1",       
-    # "S-REMISIERS": "0032_1",        
-    # "S-SUNDEP": "0032_1",          
-    # "S-ACCDEPNF&F": "0032_1",      
-    # "S-ACCDEPNMV": "0032_1",       
-    # "S-DEPNF&F": "0032_1",         
-    # "S-DEPNH/W": "0032_1",         
-    # "S-DEPNMV": "0032_1",           
-    # "S-DEPNO/E": "0032_1",         
-    # "S-F&F": "0032_1",             
-    # "S-PDEPNSW": "0032_1",         
-    # "S-PDEPRENO": "0032_1",         
-    # "S-REG RES": "0032_1",         
-    # "S-REMISIERS": "0032_1",        
-    # "S-RENO": "0032_1",            
-    # "S-REPOMGS": "0032_1",          
-    # "S-RETPROF": "0032_1",         
-    # # "S-REVREAFMGS": "0032_1",      
-    # "S-UNREAL UQS": "0032_1",      
-    # "S-UNREALMGS": "0032_1",       
-    
-    # === ITEM 74: Trade date payables ===
-    "S-OS SALES": "0074_1",         
-    
-    # === ITEM 76: Unsecured funding from non-financial corporates ===        
-    "S-SSTPAY": "0076_1",          
-    "S-PBS DLRS": "0076_1",
-    "S-REMI CA": "0076_1", 
-    
-    # === ITEM 84: Coins and banknotes ===
-    "S-PETTY CASH": "0084_1",       
-    
-    # === ITEM 85: Total central bank reserves ===
-    "S-STADEPBNM": "0085_3",        
-    
-    # === ITEM 116: Deposits/UA Funds held at financial institutions ===
-    "S-BNMFL 1MTH": "0116_1",       
-    "S-PBB CUR": "0116_1",          
-    "S-PIBB CUR": "0116_1",         
-    "S-PB CA OTH": "0116_1",        
-    "S-CB": "0116_1",               
-    "S-REMI FD": "0116_1",          
-    "S-LBFD": "0116_1",             
-    "S-MBFL 1MTH": "0116_1",        
-    "S-LBFL 1MTH": "0116_1",        
-    "S-DNBFI 1MTH": "0116_1",       
-    "S-LBFL": "0116_1",             
-    "LCR-FIOPSDEP": "0140_1",       
-    
-    # # === ITEM 140: Unsecured loans/financing to financial institutions ===
-    # "S-BNM": "0152_1",              
-    # "S-BNM FIX": "0152_1",          
-    
-    # === ITEM 152: Loans/Financing to central banks ===
-    "S-BNM": "0152_1",              
-    "S-BNM FIX": "0152_1",          
-    "S-BNM O/N": "0152_1",          
-    "S-BNM(AFS)": "0152_1",         
-    "S-BNMFL": "0152_1",            
-    "S-BNM BILL M": "0152_1",       
-    "S-BNM BILL T": "0152_1",       
-    
-    # === ITEM 206: Other short-term unsecured instruments ===
-    "S-HFT": "0206_1",             
-    "S-MGS": "0206_1",             
-    "S-MTN LN": "0206_1",          
-    "S-TERMLN": "0206_1",          
-    "S-ISLAMIC(A)": "0206_1",      
-    "S-ISLPDS (I)": "0206_1",     
-    
-    # === ITEM 245: Cash or other assets to CCP default fund ===
-    "S-MARGIN COL": "0245_3",        
-    
-    # === ITEM 246: Required stable funding for IM and CCP ===
-    "S-MARGIN COL": "0245_3",       
-    
-    # === ITEM 247: Items deducted from regulatory capital ===
-    "S-DTAX": "0247_3",              
-    "S-IA": "0247_3",                
-    "S-IAISLDE(D)": "0247_3",      
-    "S-D T ASSETS": "0247_3",      
-    
-    # === ITEM 248: Trade date receivables ===
-    "S-O/S PUR C": "0248_1",         
-    "S-CLIENT CTL": "0248_1",        
-    
-    # === ITEM 249: Interdependent assets ===
-    # (Will be populated from EQ or MNL)
-    
-    # === ITEM 251: All other assets 100% treatment ===
-    # (Will be populated from EQ or MNL)
-    
-    # === ITEM 256: Irrevocable/conditionally revocable credit facilities ===
-    "S-RCF": "0256_1",               
-    "S-SM F": "0256_1",              
-    "S-TLF": "0256_1",               
-    
-    # === ITEM 260: Guarantees and letters of credit ===
-    "OBS00100100": "0260_1",         
-    "S-GUARANTEE": "0260_1",       
-    
-    # === ITEM 282: Unsecured funding from PSEs/NDBs (D. Additional) ===
-    # (Will be populated from EQ)
+    "S-OS SALES": "0074_1",
+    "S-SSTPAY": "0076_1", "S-PBS DLRS": "0076_1", "S-REMI CA": "0076_1",
+    "S-LEASE ROUA": "0076_3", "S-PROVTAX(C)": "0076_3", "S-PROVOTH": "0076_3",
+    "S-ALLW COMM": "0076_3", "S-PROVCLGFEE": "0076_3", "S-AFRECADV": "0076_3",
+    "S-ACCEXP": "0076_3", "S-SUNCRE KAP": "0076_3", "S-SUNCRE": "0076_3",
+    "S-LOANCONTRO": "0076_3", "S-PBS PAYB": "0076_3",
+    "S-PETTY CASH": "0084_1",
+    "S-STADEPBNM": "0085_3",
+    "S-BNMFL 1MTH": "0116_1", "S-PBB CUR": "0116_1", "S-PIBB CUR": "0116_1",
+    "S-PB CA OTH": "0116_1", "S-CB": "0116_1", "S-REMI FD": "0116_1",
+    "S-LBFD": "0116_1", "S-MBFL 1MTH": "0116_1", "S-LBFL 1MTH": "0116_1",
+    "S-DNBFI 1MTH": "0116_1", "S-LBFL": "0116_1",
+    "LCR-FIOPSDEP": "0140_1",
+    "S-BNM FIX": "0152_1", "S-BNM": "0152_1",
+    "S-MARGIN COL": "0245_3",
+    "S-DTAX": "0247_3", "S-IA": "0247_3",
+    "S-O/S PUR C": "0248_1", "S-CLIENT CTL": "0248_1",
+    "S-RCF": "0256_1", "S-SM F": "0256_1", "S-TLF": "0256_1",
+    "OBS00100100": "0260_1",
 }
 
 NSFRCD_OTHER = "      "  # OTHER = '      '
@@ -272,7 +211,7 @@ def read_template(path: Path) -> list[TemplateRow]:
         for line_no, line in enumerate(fh, start=1):
             if line_no == 1:
                 continue  # ITEM = _N_; IF ITEM > 1
-            desc = line.rstrip("\n").ljust(500)[:500]
+            desc = line.rstrip("\r\n").ljust(500)[:500]
             rows.append(TemplateRow(item=line_no, desc=desc))
     return rows
 
@@ -320,19 +259,12 @@ def read_gl(path: Path) -> list[GLRecord]:
             amount = _parse_comma_number(amount_raw)
 
             set_id = line[1:20].strip()      # @002 SET_ID $19.
-            # # DEBUG
-            # if set_id.startswith("S-OS"):
-            #     print(f"FOUND S-OS: '{set_id}'")
 
             glfmt = nsfrcd_fmt(set_id)
             if glfmt.strip() == "":
                 unmapped.add(set_id)        # DEBUG
                 continue  # IF GLFMT NE '' guard - unmatched SET_ID -> no rows
             mapped.add(set_id)      # DEBUG
-
-            # # DEBUG
-            # if set_id.startswith("S-OS"):
-            #     print(f"DEBUG S-OS: set_id='{set_id}', glfmt='{glfmt}'")
 
             item = int(glfmt[0:4])       # SUBSTR(GLFMT,1,4)*1
             bucket_idx = int(glfmt[5])   # SUBSTRN(GLFMT,6,1)
@@ -342,10 +274,6 @@ def read_gl(path: Path) -> list[GLRecord]:
                 bucket[bucket_idx - 1] = amount / 1000
 
             records.append(GLRecord(item=item, utnma1=bucket[0], utnma2=bucket[1], utnma3=bucket[2]))
-
-            # # DEBUG
-            # if set_id.startswith("S-OS"):
-            #     print(f"DEBUG S-OS: item={item}, bucket_idx={bucket_idx}, amount={amount}, bucket={bucket}, records appended")
 
             if set_id == "LCR-FIOPSDEP" and bucket[0] is not None:
                 bucket[0] = -bucket[0]
@@ -360,16 +288,6 @@ def read_gl(path: Path) -> list[GLRecord]:
 
             if extra_item is not None:
                 records.append(GLRecord(item=extra_item, utnma1=bucket[0], utnma2=bucket[1], utnma3=bucket[2]))
-
-    # DEBUG
-    print(f"\n--- MAPPED SET_IDs ({len(mapped)}) ---")
-    for s in sorted(mapped):
-        print(f"  '{s}' -> {nsfrcd_fmt(s)}")
-
-    # DEBUG    
-    print(f"\n--- UNMAPPED SET_IDs ({len(unmapped)}) ---")
-    for s in sorted(unmapped):
-        print(f"  '{s}'")
 
     return records
 
@@ -508,17 +426,19 @@ def build_lcrall(gl_df: pl.DataFrame, eq_df: pl.DataFrame, nsfr_df: pl.DataFrame
 # below achieves the same grouped/ordered result without a separate physical
 # sort pass.)
 # ============================================================================
+def _sas_sum(col: str) -> pl.Expr:
+    """SAS SUM semantics: ignore missing; all-missing group -> missing (Polars would give 0)."""
+    return (
+        pl.when(pl.col(col).count() > 0)        # count() = non-null values only
+        .then(pl.col(col).sum())
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias(col)
+    )
+
 def summarize_totlcr(lcrall: pl.DataFrame) -> pl.DataFrame:
     return (
         lcrall.group_by("item")
-        .agg(
-            [
-                pl.col("utnma1").sum().alias("utnma1"),
-                pl.col("utnma2").sum().alias("utnma2"),
-                pl.col("utnma3").sum().alias("utnma3"),
-                pl.col("utnttl").sum().alias("utnttl"),
-            ]
-        )
+        .agg([_sas_sum(c) for c in ("utnma1", "utnma2", "utnma3", "utnttl")])
         .sort("item")
     )
 
@@ -543,31 +463,12 @@ def transpose_totlcr(totlcr: pl.DataFrame) -> pl.DataFrame:
 #   PUT @001 DESC $CHAR500. DLM UTNMA1 DLM UTNMA2 DLM UTNMA3 DLM DLM;
 # LCROUT is RECFM=FB (not FBA) -> no ASA carriage control required.
 # ============================================================================
-# def build_report_lines(template_rows: list[TemplateRow], totlcr: pl.DataFrame) -> list[str]:
-#     totlcr_map = {
-#         row["item"]: (row["utnma1"], row["utnma2"], row["utnma3"])
-#         for row in totlcr.iter_rows(named=True)
-#     }
 
-#     lines: list[str] = []
-#     for idx, trow in enumerate(template_rows):
-#         if idx == 0:
-#             lines.append("PUBLIC INVESTMENT BANK BERHAD")
+def _fmt_list_value(value: Optional[float]) -> str:
+    """List-output of a COMMA20.2 variable: formatted, leading blanks removed.
+    Missing (MISSING=' ') prints as a single blank."""
+    return " " if value is None else f"{value:,.2f}"
 
-#         utnma1, utnma2, utnma3 = totlcr_map.get(trow.item, (None, None, None))
-#         utnma1 = abs(utnma1) if utnma1 is not None else None
-#         utnma2 = abs(utnma2) if utnma2 is not None else None
-#         utnma3 = abs(utnma3) if utnma3 is not None else None
-
-#         line = (
-#             f"{trow.desc}{DLM}"
-#             f"{_format_comma20_2(utnma1)}{DLM}"
-#             f"{_format_comma20_2(utnma2)}{DLM}"
-#             f"{_format_comma20_2(utnma3)}{DLM}"
-#             f"{DLM}"
-#         )
-#         lines.append(line)
-#     return lines
 
 def build_report_lines(template_rows: list[TemplateRow], totlcr: pl.DataFrame) -> list[str]:
     totlcr_map = {
@@ -575,24 +476,20 @@ def build_report_lines(template_rows: list[TemplateRow], totlcr: pl.DataFrame) -
         for row in totlcr.iter_rows(named=True)
     }
 
-    lines: list[str] = []
-    for idx, trow in enumerate(template_rows):
-        if idx == 0:
-            lines.append("PUBLIC INVESTMENT BANK BERHAD")
-
-        utnma1, utnma2, utnma3 = totlcr_map.get(trow.item, (None, None, None))
-        utnma1 = abs(utnma1) if utnma1 is not None else None
-        utnma2 = abs(utnma2) if utnma2 is not None else None
-        utnma3 = abs(utnma3) if utnma3 is not None else None
-
-        # Fixed width format - NO DELIMITERS
-        line = (
-            f"{trow.desc:<500}"  # Description padded to 500 chars
-            f"{_format_comma20_2(utnma1)}"  # 20 chars
-            f"{_format_comma20_2(utnma2)}"  # 20 chars
-            f"{_format_comma20_2(utnma3)}"  # 20 chars
+    lines: list[str] = [ "PUBLIC INVESTMENT BANK BERHAD".ljust(LRECL) ]
+    for trow in template_rows:
+        utnma1, utnma2, utnma3 = (
+            None if v is None else abs(v)
+            for v in totlcr_map.get(trow.item, (None, None, None))
         )
-        lines.append(line)
+        line = (
+            f"{trow.desc:<500}"
+            f"{DLM} {_fmt_list_value(utnma1)} "
+            f"{DLM} {_fmt_list_value(utnma2)} "
+            f"{DLM} {_fmt_list_value(utnma3)} "
+            f"{DLM} {DLM}"
+        )
+        lines.append(line.ljust(LRECL))
     return lines
 
 
@@ -600,6 +497,61 @@ def write_report(lines: list[str], output_path: Path) -> None:
     with output_path.open("w", encoding="latin1", newline="") as fh:
         for line in lines:
             fh.write(line + "\n")
+
+
+def write_xlsx(template_rows: list[TemplateRow], totlcr: pl.DataFrame, output_path: Path) -> None:
+    """Write the NSFR report to .xlsx: title row, then one row per template item
+    (description + 3 maturity buckets as ABS numeric values, COMMA20.2 style)."""
+    totlcr_map = {
+        row["item"]: (row["utnma1"], row["utnma2"], row["utnma3"])
+        for row in totlcr.iter_rows(named=True)
+    }
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "NSFR"
+
+    ws.append(["PUBLIC INVESTMENT BANK BERHAD"])
+    ws["A1"].font = Font(bold=True)
+
+    for trow in template_rows:
+        values = totlcr_map.get(trow.item, (None, None, None))
+        ws.append([trow.desc.rstrip()] + [abs(v) if v is not None else None for v in values])
+
+    for row in ws.iter_rows(min_row=2, min_col=2, max_col=4):
+        for cell in row:
+            cell.number_format = "#,##0.00"
+    ws.column_dimensions["A"].width = 80
+    for col in ("B", "C", "D"):
+        ws.column_dimensions[col].width = 22
+
+    wb.save(output_path)
+
+
+def sftp_upload_to_pivb(local_path: Path, remote_name: str) -> None:
+    """
+    Equivalent of JCL RUNSFTP: put the report to the PIVB LCR file server
+    (home directory, no CD). Binary transfer, because the file is now a real .xlsx
+    (the original lzopts mode=text conversion applied to the old text extract).
+    """
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(LCR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    # HOST_KEY is blank for this row in ctl_dwh_sftp_info, so strict pinning is not possible.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to {LCR_HOST_DESC} {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            print(f"  SFTP upload: {local_path.name} -> {remote_name}")
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
+    finally:
+        ssh.close()
+    print("  PIVB upload complete.")
 
 
 # ============================================================================
@@ -615,8 +567,6 @@ def write_sftp_command(rptdt: str, output_path: Path) -> Path:
 
 # ----------------------------------------------------------------------------
 # JCL step RUNSFTP (COZBATCH) - mainframe SFTP submission of the report file.
-# This is mainframe/JCL infrastructure, not portable to Python; left as a
-# commented placeholder for reference only, not executed:
 #
 # export PASSWD_DSN='OPER.PBB.CONTROL(SAS#SFTP)'
 # $coz_bin/cozsftp $ssh_opts -b- sas2finlcr@192.168.56.10 <<EOB
@@ -626,25 +576,27 @@ def write_sftp_command(rptdt: str, output_path: Path) -> Path:
 # //           DD *
 # EOB
 # ----------------------------------------------------------------------------
-
-
 def main() -> None:
-    # DATA REPTDATE; REPTDATE = TODAY()-DAY(TODAY());  -> last day of prior month
-    reptdate_values = get_monthly_reptdate_values()
-    reptmon = reptdate_values.reptmon                       # REPTMON: Z2.
-    reptday = reptdate_values.reptday                        # REPTDAY: Z2.
-    rdate = reptdate_values.ddmmyy8                           # RDATE:  DDMMYY8.
-    rptdt = reptdate_values.reptdate.strftime("%Y%m%d")       # RPTDT:  YYMMDDN8.
+    batch_date = get_batch_date(BATCH_SOURCE)
+    # batch_date = date(2026, 7, 1)     # UAT Testing
 
-    print(f"Report date (REPTDATE) : {reptdate_values.reptdate}")
+    # SAS: TODAY()-DAY(TODAY()) -> last day of the previous month.
+    # If DP batch date is already a month-end, use it; otherwise step back to the previous month-end.
+    if (batch_date + timedelta(days=1)).day == 1:
+        reptdate = batch_date
+    else:
+        reptdate = batch_date - timedelta(days=batch_date.day)
+
+    reptmon  = reptdate.strftime("%m")               # REPTMON: Z2.
+    reptday  = reptdate.strftime("%d")               # REPTDAY: Z2.
+    rdate    = reptdate.strftime("%d/%m/%y")         # RDATE:  DDMMYY8.
+    rptdt    = reptdate.strftime("%Y%m%d")           # RPTDT:  YYMMDDN8.
+
+    print(f"Report date (REPTDATE) : {reptdate}")
     print(f"REPTMON                : {reptmon}")
     print(f"REPTDAY                : {reptday}")
     print(f"RDATE (DDMMYY8.)       : {rdate}")
     print(f"RPTDT (YYMMDDN8.)      : {rptdt}")
-
-    # glpivb_file = get_latest_file(INPUT_DIR, prefix=GLPIVB_PREFIX)
-    # equa_file = get_latest_file(INPUT_DIR, prefix=EQUA_PREFIX)
-    # mnl1_file = get_latest_file(INPUT_DIR, prefix=MNL1_PREFIX)
 
     glpivb_file = GLPIVB_DIR
     equa_file   = EQUA_DIR
@@ -653,48 +605,25 @@ def main() -> None:
     template_rows = read_template(TEMPLATE_FILE)
 
     gl_df = gl_records_to_df(read_gl(glpivb_file))
-    print("\n--- GL (sorted by ITEM) ---")
-    print(gl_df)
+    # print("\n--- GL (sorted by ITEM) ---")
+    # print(gl_df)
 
     eq_df = eq_records_to_df(read_eq(equa_file))
-    print("\n--- EQ ---")
-    print(eq_df)
+    # print("\n--- EQ ---")
+    # print(eq_df)
 
     nsfr_df = nsfr_records_to_df(read_nsfr_manual(mnl1_file))
 
     lcrall = build_lcrall(gl_df, eq_df, nsfr_df)
-    print("\n--- LCRALL (SRC, ITEM, UTNMA1-3) ---")
-    print(lcrall.select(["src", "item", "utnma1", "utnma2", "utnma3"]))
+    # print("\n--- LCRALL (SRC, ITEM, UTNMA1-3) ---")
+    # print(lcrall.select(["src", "item", "utnma1", "utnma2", "utnma3"]))
 
     totlcr = summarize_totlcr(lcrall)
     # print("\n--- TOTLCR ---")
     # print(totlcr)
-    print("\n--- TOTLCR ALL---")
-    with pl.Config(tbl_rows=1000):
-        print(totlcr)
-
-    # # DEBUG
-    # print("\n--- ITEM 76 DETAILS (all rows) ---")
+    # print("\n--- TOTLCR ALL---")
     # with pl.Config(tbl_rows=1000):
-    #     item_76_rows = lcrall.filter(pl.col("item") == 76)
-    #     print(item_76_rows.select(["src", "utnma1", "utnma2", "utnma3"]))
-
-    # # DEBUG
-    # print("\n--- DEBUG: Item contributions from GL (src='WLK') ---")
-    # with pl.Config(tbl_rows=1000):
-    #     for item in [206, 247, 251]:
-    #         print(f"\nITEM {item}:")
-    #         # Filter GL rows for this item
-    #         gl_rows = lcrall.filter((pl.col("src") == "WLK") & (pl.col("item") == item))
-    #         if gl_rows.height == 0:
-    #             print("  No GL rows")
-    #         else:
-    #             print(gl_rows.select(["src", "item", "utnma1", "utnma2", "utnma3"]))
-    #         # Show EQ and MNL contributions too
-    #         eq_rows = lcrall.filter((pl.col("src") == "EQU") & (pl.col("item") == item))
-    #         if eq_rows.height > 0:
-    #             print("  EQ rows:")
-    #             print(eq_rows.select(["src", "item", "utnma1", "utnma2", "utnma3"]))
+    #     print(totlcr)
 
     _gtotlcr = transpose_totlcr(totlcr)  # produced for SAS parity only, unused further
 
@@ -705,10 +634,18 @@ def main() -> None:
     output_path = OUTPUT_DIR / f"{output_filename}.txt"
     write_report(report_lines, output_path)
 
-    sftp_path = write_sftp_command(rptdt, output_path)
+    xlsx_path = OUTPUT_DIR / f"{output_filename}.xlsx"
+    write_xlsx(template_rows, totlcr, xlsx_path)
+
+    remote_name = f"NSFR_{rptdt}_MTH{REMOTE_EXT}"
+    print("\nUploading report to PIVB LCR File Server via SFTP...")
+    sftp_upload_to_pivb(xlsx_path, remote_name)
+
+    # sftp_path = write_sftp_command(rptdt, output_path)
 
     print(f"\nOutput report written to : {output_path}")
-    print(f"SFTP command file        : {sftp_path}")
+    print(f"Output XLSX written to   : {xlsx_path}")
+    # print(f"SFTP command file        : {sftp_path}")
     # print("\n--- Report contents ---")
     # for line in report_lines:
     #     print(line)
