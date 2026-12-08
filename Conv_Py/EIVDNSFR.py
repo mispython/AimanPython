@@ -51,11 +51,11 @@ OUTPUT_DIR = BASE_DIR / "output" / "EIVDNSFR"
 TEMPLATE_FILE = INPUT_DIR / "NSFR_TEMPLATE.txt"
 
 # Dated DAILY feeds.
-EQUA_DIR   = INPUT_DIR / "EQNSF_DAILY.txt"      # SAP.PIVB.EQNSF.DAILY.TXT(0)
-GLPIVB_DIR = INPUT_DIR / "DAILY_LCR.txt"        # SAP.APPL.PIVB.DAILY.LCR(0)
+EQUA_DIR   = INPUT_DIR / "EQNSF.txt"      # SAP.PIVB.EQNSF.DAILY.TXT(0)
+GLPIVB_DIR = INPUT_DIR / "PIVB_LCR.txt"        # SAP.APPL.PIVB.DAILY.LCR(0)
 # MNL1 DSN carries no DAILY/MTHEND qualifier in the original JCL - same feed
 # name is shared between the monthly and daily jobs.
-MNL1_DIR   = INPUT_DIR / "MNL_NSFR_LCR.txt"     # SAP.PIVB.MNL.NSFR.LCR(0)
+MNL1_DIR   = INPUT_DIR / "MNL_NSFR.txt"     # SAP.PIVB.MNL.NSFR.LCR(0)
 
 DLM = "\x05"  # SAS: DLM='05'X
 
