@@ -11,7 +11,7 @@ Purpose : JCL orchestrator for the New Liquidity Framework / Top-50/100
               %INC PGM(EIBMRLFM);
               %INC PGM(EIBMTOP5);
           All temporary Parquet files are deleted when the run ends.
-          TOP50 / INDTOP50 / CORTOP50 are SFTP'd to the EDW folder (ask.py).
+          TOP50 / INDTOP50 / CORTOP50 are SFTP'd to the EDW folder.
 
           This is the PBB job: DEPOSIT / FD / LOAN / BNM1 inputs hold PBB and
           PIBB together, so rows with ENTITY_CD = 'PIBB' are dropped while
@@ -137,7 +137,7 @@ MNILN_DIR = BASE_DIR / "ln/dwh/enrichment"
 INPUT_LNCOMM_FILE = MNILN_DIR / f"enrh_ln_comm_m{REPTMON}.sas7bdat"
 
 # //CISLN DD DSN=SAP.PBB.CISBEXT.DP
-INPUT_CISLN_DEPOSIT_FILE = Path("/dwh/rs_cis") / f"cisr1ca{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
+INPUT_CISLN_DEPOSIT_FILE = Path("/dwh/rs_cis") / f"cisr1ca{REPTMON}{NOWK}{REPTYEA2}.sas7bdat"
 
 # //CISDP DD DSN=SAP.PBB.CRM.CISBEXT
 INPUT_CISDP_DEPOSIT_FILE = BASE_DIR / "cis/mart/enrichment" / "enrh_exdwh_cisr1.sas7bdat"
@@ -147,20 +147,20 @@ FORATE_DIR = Path("/exdwh/host/forate")
 INPUT_FORATE_FILE = FORATE_DIR / "forate.sas7bdat"
 INPUT_FORATEBKP_FILE = FORATE_DIR / "foratebkp.sas7bdat"
 
-# //DCIWH DD DSN=SAP.PBB.DCIWH - Need to confirm from Adli
-INPUT_DCIWH_DIR = Path("/")
+# //DCIWH DD DSN=SAP.PBB.DCIWH
+INPUT_DCIWH_DIR = Path("/dwh/dci")
 
 # //PROVSUB DD DSN=SAP.PBB.CCRIS.PROVSUB(0) -- flat text file, kept as .txt
-INPUT_PROVSUB_FILE = Path("/host_pq/mis/input/textfile") / "PBB_CCRIS_PROVSUB.txt"
+INPUT_PROVSUB_FILE = Path("/host_pq/mis/input/textfile/CCRIS_PROVSUB") / f"PBB_CCRIS_PROVSUB_{REPTYEA2}{REPTMON}.txt"
 
 # //BNMK DD DSN=SAP.PBB.KAPITI.SASDATA -- K1TBL / K3TBL / DCIWTB members
 INPUT_BNMK_DIR = Path("/exdwh/host/kapiti")
 
-# //PAY DD DSN=SAP.PBB.LNPAYSCH(0) - Need to confirm from Jay
-INPUT_PAY_DIR = Path("/")
+# //PAY DD DSN=SAP.PBB.LNPAYSCH(0)
+INPUT_PAY_DIR = Path("/dwh/ln_ln")
 
-# //NID DD DSN=SAP.PBB.RNID.SASDATA - Need to confirm from Adli
-INPUT_NID_DIR = Path("/")
+# //NID DD DSN=SAP.PBB.RNID.SASDATA
+INPUT_NID_DIR = Path("/dwh/rnid")
 
 # //BNM1 DD DSN=SAP.PBB.SASDATA -- LOAN / ULOAN members (ENTITY_CD != 'PIBB')
 INPUT_BNM1_DIR = Path("/dwh/dwh_m/tempsource/ln")
@@ -174,7 +174,7 @@ CHUNK_ROWS = 500_000
 # # ---- SFTP (FTPTOP50 -> EDW, cd /stgsrcsys/host/ftpfiles) ----------
 # EDW_HOST_DESC = "PIVB File Server"                 # HOST_DESC row in ctl_dwh_sftp_info.sas7bdat
 # EDW_REMOTE_DIR = "/stgsrcsys/host/ftpfiles"
-# SFTP_OUTPUTS = [                                   # (local file in OUTPUT_DIR, remote name per ask.py)
+# SFTP_OUTPUTS = [                                   # (local file in OUTPUT_DIR, remote name)
 #     ("INDTOP50.txt", "INDTOP50.TXT"),
 #     ("CORTOP50.txt", "CORTOP50.TXT"),
 #     ("TOP50.txt", "TOP50.TXT"),
@@ -428,12 +428,12 @@ def main() -> None:
         cisdp_deposit_cache = _load_cached(INPUT_CISDP_DEPOSIT_FILE, tmp_dir, "CISDP.DEPOSIT")
         forate_cache        = _load_cached(INPUT_FORATE_FILE, tmp_dir, "FORATE")
         foratebkp_cache     = _load_cached(INPUT_FORATEBKP_FILE, tmp_dir, "FORATEBKP")
-        dciwh_dci_cache     = _load_cached(INPUT_DCIWH_DIR / f"dci{reptmon}{nowk}.sas7bdat", tmp_dir, "DCIWH.DCI")
+        dciwh_dci_cache     = _load_cached(INPUT_DCIWH_DIR / f"dci{reptmon}{nowk}{reptyea2}.sas7bdat", tmp_dir, "DCIWH.DCI")
         k1tbl_cache         = _load_cached(INPUT_BNMK_DIR / f"k1tbl{reptmon}{nowk}.sas7bdat", tmp_dir, "BNMK.K1TBL")
         k3tbl_cache         = _load_cached(INPUT_BNMK_DIR / f"k3tbl{reptmon}{nowk}.sas7bdat", tmp_dir, "BNMK.K3TBL")
         bnmk_dciwtb_cache   = _load_cached(INPUT_BNMK_DIR / f"dciwtb{reptmon}{nowk}.sas7bdat", tmp_dir, "BNMK.DCIWTB")
         lnpay_cache         = _load_cached(INPUT_PAY_DIR / f"lnpay{reptmon}{nowk}{reptyea2}.sas7bdat", tmp_dir, "PAY.LNPAY")
-        nid_rnid_cache      = _load_cached(INPUT_NID_DIR / f"rnid{reptday}.sas7bdat", tmp_dir, "NID.RNID")
+        nid_rnid_cache      = _load_cached(INPUT_NID_DIR / f"rnid{reptyea2}{reptmon}{reptday}.sas7bdat", tmp_dir, "NID.RNID")
 
         provsub_txt_path = INPUT_PROVSUB_FILE  # flat file, no parquet conversion
 
