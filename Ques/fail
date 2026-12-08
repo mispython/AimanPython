@@ -1,217 +1,47 @@
-import gc
-import sys
-import tempfile
+# //CISDP DD DSN=SAP.PBB.CRM.CISBEXT -- built from two files: cisr1sa (SA) + cisr1fd (FD)
+CISDP_DIR = BASE_DIR / "cis/mart/enrichment"
+INPUT_CISDP_SA_FILE = CISDP_DIR / "enrh_exdwh_cisr1sa.sas7bdat"
+INPUT_CISDP_FD_FILE = CISDP_DIR / "enrh_exdwh_cisr1fd.sas7bdat"
 
 
 
 
-PROGRAM_NAME   = "EIIWKAPE"
-PROGRAM_NAME   = "EIBWKAPE"
-# ----------------------------------------------------------------------------
-# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
-#   ONLY(003) DAY(DAY) MONTH(JANUARY APRIL JULY OCTOBER)
-#   ONLY(004) DAY(DAY) MONTH(JUNE)
-#   ONLY(011) DAY(DAY) MONTH            -> every month
-#   ONLY(018) DAY(DAY) MONTH            -> every month
-#   ONLY(025) DAY(DAY) MONTH(NOVEMBER)
-# Key = day of month, value = set of months (1-12) the program may run.
-# ----------------------------------------------------------------------------
-ALL_MONTHS = set(range(1, 13))
-RUN_SCHEDULE = {
-    3:  {1, 4, 7, 10},
-    4:  {6},
-    11: ALL_MONTHS,
-    18: ALL_MONTHS,
-    25: {11},
-}
+# //CISDP DD DSN=SAP.PBB.CRM.CISBEXT -- built from two files: cisr1sa (SA) + cisr1fd (FD)
+CISDP_DIR = BASE_DIR / "cis/mart/enrichment"
+INPUT_CISDP_SA_FILE = CISDP_DIR / "enrh_exdwh_cisr1sa.sas7bdat"
+INPUT_CISDP_FD_FILE = CISDP_DIR / "enrh_exdwh_cisr1fd.sas7bdat"
 
 
 
 
-# ============================================================================
-# HELPER: SCHEDULE CHECK (report-date driven)
-# ============================================================================
-def is_scheduled_run(report_date: date) -> bool:
-    """True when report_date's day-of-month / month is in RUN_SCHEDULE."""
-    months = RUN_SCHEDULE.get(report_date.day)
-    return months is not None and report_date.month in months
+def _build_cisdp_parquet(cis_sa: Path, cis_fd: Path, dst: Path) -> Path:
+    """CISDP (SAP.PBB.CRM.CISBEXT): stack cisr1sa and cisr1fd into one CIS dataset.
+    Columns are matched by name; rows from both files are kept as they are."""
+    print("  [CISDP] Combining cisr1sa + cisr1fd ...")
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT * FROM read_parquet('{cis_sa.as_posix()}')
+                UNION ALL BY NAME
+                SELECT * FROM read_parquet('{cis_fd.as_posix()}')
+            ) TO '{dst.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)
+        """)
+        kept = con.execute(f"SELECT COUNT(*) FROM read_parquet('{dst.as_posix()}')").fetchone()[0]
+    finally:
+        con.close()
+    print(f"  [CISDP] Done - {kept:,} rows kept.")
+    return dst
 
 
 
 
-REPTDATE = get_batch_date(BATCH_SOURCE)
+        cisdp_sa_raw        = _load_cached(INPUT_CISDP_SA_FILE, tmp_dir, "CISDP raw SA")
+        cisdp_fd_raw        = _load_cached(INPUT_CISDP_FD_FILE, tmp_dir, "CISDP raw FD")
+        cisdp_deposit_cache = _build_cisdp_parquet(cisdp_sa_raw, cisdp_fd_raw, tmp_dir / "CISDP__DEPOSIT.parquet")
+        cisdp_sa_raw.unlink(missing_ok=True)         # raw SA / FD parts are not needed after this point
+        cisdp_fd_raw.unlink(missing_ok=True)
 
-if not is_scheduled_run(REPTDATE):
-    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
-          f"run date. Exiting without processing.")
-    _TMP.cleanup()
-    sys.exit(0)
 
-REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  (01, 16, 23, 30)
-SDESC   = "PUBLIC ISLAMIC BANK BERHAD"
 
 
-
-
-REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  (01, 16, 23, 30)
-SDESC   = "PUBLIC BANK BERHAD"
-
-
-
-
-============================ EIIWREXL
-
-import sys
-import tempfile
-from datetime import date, timedelta
-from pathlib import Path
-
-
-
-
-BATCH_SOURCE   = "SAS"      # SOURCE_SYSTEM_CD used for the report date
-PROGRAM_NAME   = "EIIWREXL"
-
-# ----------------------------------------------------------------------------
-# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
-#   ONLY(003) DAY(DAY) MONTH(JANUARY APRIL JULY OCTOBER)
-#   ONLY(004) DAY(DAY) MONTH(JUNE)
-#   ONLY(018) DAY(DAY) MONTH            -> every month
-# Key = day of month, value = set of months (1-12) the program may run.
-# ----------------------------------------------------------------------------
-ALL_MONTHS = set(range(1, 13))
-RUN_SCHEDULE = {
-    3:  {1, 4, 7, 10},
-    4:  {6},
-    18: ALL_MONTHS,
-}
-
-
-
-
-# ============================================================================
-# HELPER: SCHEDULE CHECK (report-date driven)
-# ============================================================================
-def is_scheduled_run(report_date: date) -> bool:
-    """True when report_date's day-of-month / month is in RUN_SCHEDULE."""
-    months = RUN_SCHEDULE.get(report_date.day)
-    return months is not None and report_date.month in months
-
-
-
-
-REPTDATE = get_batch_date(BATCH_SOURCE)
-
-if not is_scheduled_run(REPTDATE):
-    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
-          f"run date. Exiting without processing.")
-    sys.exit(0)
-
-_day = REPTDATE.day
-
-
-
-
-_day = REPTDATE.day
-if 1 <= _day <= 8:
-    NOWK = "4"
-elif 9 <= _day <= 15:
-    NOWK = "1"
-elif 16 <= _day <= 22:
-    NOWK = "2"
-else:
-    NOWK = "3"
-
-# Week 4 = month-end dataset, available from the 1st-8th of the next month:
-# the file month (and year, in January) is the previous month.
-if NOWK == "4":
-    _data_date = REPTDATE.replace(day=1) - timedelta(days=1)
-else:
-    _data_date = REPTDATE
-
-REPTDAY  = f"{REPTDATE.day:02d}"           # DD token in input filenames (batch day)
-REPTMON  = f"{_data_date.month:02d}"       # month of the dataset
-REPTYEAR = _data_date.strftime("%y")       # year of the dataset
-REPTWEEK = NOWK
-REPTDT   = REPTDATE.strftime("%d%m%y")     # PUT(REPTDATE,DDMMYYN6.)
-
-
-
-
-============================ EIMBTCOL / EIWIBT1C / EIWBTR1C
-
-import calendar
-import gc
-import sys
-
-
-
-
-import calendar
-import gc
-import sys
-from pathlib import Path
-
-
-
-
-import calendar
-import gc
-import sys
-import tempfile
-
-
-
-
-PROGRAM_NAME   = "EIWBTR1C"        # "EIMBTCOL" / "EIWIBT1C" in the other two files
-
-# ----------------------------------------------------------------------------
-# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
-#   ONLY(022) LAST(001) DAY(DAY) MONTH  -> 22nd and last day of every month
-# ----------------------------------------------------------------------------
-SCHEDULED_DAYS   = {22}
-RUN_ON_MONTH_END = True
-
-
-
-
-# ============================================================================
-# HELPER: SCHEDULE CHECK (report-date driven)
-# ============================================================================
-def is_scheduled_run(report_date: date) -> bool:
-    """True on the 22nd (week 3) and on the last day of the month (week 4)."""
-    last_day = calendar.monthrange(report_date.year, report_date.month)[1]
-    return (
-        report_date.day in SCHEDULED_DAYS
-        or (RUN_ON_MONTH_END and report_date.day == last_day)
-    )
-
-
-
-
-reptdate = get_batch_date(BATCH_SOURCE)       # SOURCE_SYSTEM_CD = 'SAS'
-
-if not is_scheduled_run(reptdate):
-    print(f"{PROGRAM_NAME}: report date {reptdate:%d/%m/%Y} is not a scheduled "
-          f"run date. Exiting without processing.")
-    sys.exit(0)
-
-REPTYEAR = reptdate.strftime("%y")            # PUT(REPTDATE,YEAR2.)
-
-
-
-
-REPTDATE  = get_batch_date(BATCH_SOURCE)
-# REPTDATE  = date(2026, 6, 30)     # Testing date
-
-if not is_scheduled_run(REPTDATE):
-    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
-          f"run date. Exiting without processing.")
-    sys.exit(0)
-
-REPTYEAR  = REPTDATE.strftime("%y")      # YEAR2.
-
-
-
-
-.unique(subset=["ACCTNO"], keep="first", maintain_order=True)
