@@ -87,7 +87,7 @@ def get_sftp_info(host_desc: str):
 # Input directories - Production
 BASE_DIR          = Path("/dwh")
 INPUT_LOAN_DIR    = BASE_DIR / "lnd_ln"
-INPUT_CIS_DIR     = BASE_DIR / "rs_cis"
+INPUT_CIS_DIR     = BASE_DIR / "rsd_cis"
 INPUT_BRANCH_FILE = Path("/sasdata/rawdata/lookup") / "LKP_BRANCH"
 
 OUTPUT_DIR  = Path("/host_pq/mis/output/ln/report")
@@ -181,8 +181,8 @@ def _find_input(directory: Path, stem: str) -> Path:
 
 loan_path  = _find_input(INPUT_LOAN_DIR, f"ln{REPTYEAR}{REPTMON}{REPTDAY}")
 loanx_path = _find_input(INPUT_LOAN_DIR, f"ln{REPTPYEA}{REPTPMON}{REPTPDAY}")
-cisln_path = _find_input(INPUT_CIS_DIR,  f"cisr1ln{REPTMON}{REPTWEEK}{REPTYEAR}")
-cisdp_path = _find_input(INPUT_CIS_DIR,  f"cisr1ca{REPTMON}{REPTWEEK}{REPTYEAR}")
+cisln_path = _find_input(INPUT_CIS_DIR,  f"cisr1ln{REPTYEAR}{REPTPMON}{REPTPDAY}")
+cisdp_path = _find_input(INPUT_CIS_DIR,  f"cisr1ca{REPTYEAR}{REPTPMON}{REPTPDAY}")
 
 print(f"  LOAN  : {loan_path.name}")
 print(f"  LOANX : {loanx_path.name}")
@@ -309,18 +309,15 @@ def build_cisnm() -> pl.DataFrame:
 
 # ============================================================================
 # STEP 5: BUILD SASC  (current-period loan summary, one row per BRANCH+ACCTNO)
-# FLAG-01: ACCTYPE column does not exist in the parquet file.
-# Original SAS derives CATG from ACCTYPE ('OD'/'LN') + PRODUCT.
-# LNTYPE is used as substitute based on observed values:
-#   OD                → CATG='OD'  (with PRODUCT exclusion 107,173)
-#   HP                → CATG='HP'
-#   RC                → CATG='RC'
-#   HL/FL/ST/FR/FT/FS → CATG='TL' (assumed term loan variants)
-#   null (183 rows)   → excluded (same as SAS IF CATG NE '  ')
-# This mapping has NOT been formally verified against the original
-# SAS ACCTYPE derivation. Output may differ if the assumption is wrong.
-# ACTION REQUIRED: Confirm with data/business team that LNTYPE is the
-# correct equivalent of ACCTYPE in this parquet dataset.
+# ACCTYPE does not exist in the parquet file, so it is derived from ACCTNO:
+#   ACCTYPE='OD'  <=>  ACCTNO between 3000000000 and 3999999999
+#   ACCTYPE='LN'  <=>  ACCTNO outside that range (dataset contains only OD + LN)
+# CATG rules (same order as the SAS program; WHEN order must not be changed):
+#   OD : 3-series ACCTNO, PRODUCT not in (107,173)  (107/173 = SAS DELETE)
+#   RC : PRODUCT in (302,350,364,365,506,902,903,910,925,951)
+#   HP : PRODUCT in (128,130,131,132,380,381,700,705,720,725)
+#   TL : any other non-3-series ACCTNO
+#   NULL (excluded by WHERE CATG IS NOT NULL) : 3-series ACCTNO with PRODUCT 107/173
 # ============================================================================
 def build_sasc() -> pl.DataFrame:
     with temp_parquet(loan_path, "LOAN") as loan_pq:
@@ -336,11 +333,15 @@ def build_sasc() -> pl.DataFrame:
                         CAST(APPRLIM2 AS DOUBLE)  AS APPRLIM2,
                         CAST(BALANCE  AS DOUBLE)  AS BALANCE,
                         CASE
-                            WHEN LNTYPE = 'OD'
-                                 AND CAST(PRODUCT AS INTEGER) NOT IN (107,173) THEN 'OD'
-                            WHEN LNTYPE = 'HP'                             THEN 'HP'
-                            WHEN LNTYPE = 'RC'                             THEN 'RC'
-                            WHEN LNTYPE IN ('HL','FL','ST','FR','FT','FS') THEN 'TL'
+                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
+                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
+                                                                            THEN 'OD'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
+                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
+                                                                            THEN 'TL'
                             ELSE NULL
                         END AS CATG
                     FROM read_parquet('{loan_pq.as_posix()}')
@@ -380,11 +381,15 @@ def build_sasp() -> pl.DataFrame:
                         CAST(APPRLIMT AS DOUBLE)  AS APPRLIMT,
                         CAST(BALANCE  AS DOUBLE)  AS BALANCE,
                         CASE
-                            WHEN LNTYPE = 'OD'
-                                 AND CAST(PRODUCT AS INTEGER) NOT IN (107,173) THEN 'OD'
-                            WHEN LNTYPE = 'HP'                             THEN 'HP'
-                            WHEN LNTYPE = 'RC'                             THEN 'RC'
-                            WHEN LNTYPE IN ('HL','FL','ST','FR','FT','FS') THEN 'TL'
+                            WHEN CAST(ACCTNO AS BIGINT) BETWEEN 3000000000 AND 3999999999
+                                 AND COALESCE(CAST(PRODUCT AS INTEGER), 0) NOT IN (107,173)
+                                                                            THEN 'OD'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (302,350,364,365,506,902,903,910,925,951)  THEN 'RC'
+                            WHEN CAST(PRODUCT AS INTEGER) IN
+                                 (128,130,131,132,380,381,700,705,720,725)  THEN 'HP'
+                            WHEN CAST(ACCTNO AS BIGINT) NOT BETWEEN 3000000000 AND 3999999999
+                                                                            THEN 'TL'
                             ELSE NULL
                         END AS CATG
                     FROM read_parquet('{loanx_pq.as_posix()}')
