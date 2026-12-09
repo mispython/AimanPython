@@ -1,52 +1,161 @@
-Step 4: Building FCY (FD) dataset...
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIBDRBDP.py", line 74, in <module>
-    import EIBDRB01  # noqa: F401,E402
-  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 292, in <module>
-    fcy_raw = read_fcy_raw()
-  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 218, in read_fcy_raw
-    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
-NameError: name 'tempfile' is not defined
-
-
-
-
-
-69	    print(f"[EIBDPTER] Reading {FCY_PATH} + {FD_PATH} ...")
-[EIBDPTER] Reading /dwh/dp_fcy/fcy261112.sas7bdat + /sas/deposit/dwh/integration/intg_dp_acct_fd_d12.sas7bdat ...
-70	    fd_df = read_fd()
-71	    if not FD_PATH.exists():
-72	        raise FileNotFoundError(f"Account dataset not found: {FD_PATH}")
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIBDPTER.py", line 847, in <module>
-    main()
-  File "/sas/pythonITD/mis/Job/EIBDPTER.py", line 809, in main
-    fd_df = read_fd()
-  File "/sas/pythonITD/mis/Job/EIBDPTER.py", line 244, in read_fd
-    raise FileNotFoundError(f"Account dataset not found: {FD_PATH}")
-FileNotFoundError: Account dataset not found: /sas/deposit/dwh/integration/intg_dp_acct_fd_d12.sas7bdat
-
-
-
-
-
-Program start : 2026/12/01 08:10:44
-
 1	"""
-2	from __future__ import annotations
+2	import os
 3	import gc
-4	import tempfile
-5	from pathlib import Path
-6	from datetime import date
-7	import duckdb
-8	import pandas as pd
-9	import paramiko
-10	import polars as pl
-11	import pyarrow as pa
-12	import pyarrow.parquet as pq
-13	def get_batch_date(source_system_cd: str) -> date:
-14	RDATE: date = get_batch_date(BATCH_SOURCE)      # actual report date (used for filtering)
+4	import sys
+5	import tempfile
+6	from contextlib import contextmanager
+7	from datetime import date, datetime, timedelta
+8	from decimal import Decimal, ROUND_HALF_UP
+9	from pathlib import Path
+10	import duckdb
+11	import pandas as pd
+12	import paramiko
+13	import polars as pl
+14	import pyarrow as pa
+15	import pyarrow.parquet as pq
+16	BATCH_DATE_CTL_FILE = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+17	SFTP_CONTROL_FILE   = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+18	def get_batch_date_dwh(source_system_cd: str) -> str:
+19	def get_sftp_info(host_desc: str):
+20	BASE_DIR          = Path("/dwh")
+21	INPUT_LOAN_DIR    = BASE_DIR / "lnd_ln"
+22	INPUT_CIS_DIR     = BASE_DIR / "rsd_cis"
+23	INPUT_BRANCH_FILE = Path("/sasdata/rawdata/lookup") / "LKP_BRANCH"
+24	OUTPUT_DIR  = Path("/host_pq/mis/output/ln/report")
+25	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+26	TEMP_DIR = None
+27	SOURCE_SYSTEM_CD = "LN"
+28	DRR_HOST_DESC    = "Data Report Repository (DRR)"
+29	DRR_REMOTE_DIR   = "BBRS-BBR/LN1M"
+30	CHUNK_ROWS   = 500_000
+31	ROW_LIMIT    = int(os.environ.get("ROW_LIMIT", 0))   # 0 = no limit (test mode via env)
+32	PAGE_SIZE      = 60    # lines per page (SAS default)
+33	HEADER_LINES   = 10    # header block occupies 10 lines
+34	print("Step 1: Deriving report date...")
+Step 1: Deriving report date...
+35	batch_dt = datetime.strptime(get_batch_date_dwh(SOURCE_SYSTEM_CD), "%Y-%m-%d %H:%M:%S")
+36	    if not BATCH_DATE_CTL_FILE.exists():
+37	    ctl = pd.read_sas(BATCH_DATE_CTL_FILE, format="sas7bdat", encoding="utf-8")
+38	    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+39	    rows = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd]
+40	    if rows.empty:
+41	    batch_dttm = pd.to_datetime(rows.iloc[0]["BATCH_DTTM"])
+42	    return batch_dttm.strftime("%Y-%m-%d %H:%M:%S")
+43	reptdate = batch_dt.date()
+44	reptpdat = reptdate - timedelta(days=1)
+45	RDATE     = reptdate.strftime("%d/%m/%y")      # DDMMYY8.
+46	REPTDAY   = reptdate.strftime("%d")
+47	REPTMON   = reptdate.strftime("%m")
+48	REPTYEAR  = reptdate.strftime("%y")
+49	REPTPDAY  = reptpdat.strftime("%d")
+50	REPTPMON  = reptpdat.strftime("%m")
+51	REPTPYEA  = reptpdat.strftime("%y")
+52	if 1 <= reptdate.day <= 8:
+53	    REPTWEEK = "1"
+54	OUTPUT_FILE      = OUTPUT_DIR / f"LN1M{REPTDAY}{REPTMON}.txt"
+55	REMOTE_FILE_NAME = f"LN1M{REPTDAY}{REPTMON}.TXT"
+56	print(f"  Report date  : {RDATE}")
+  Report date  : 08/12/26
+57	print(f"  Current      : {REPTMON}/{REPTDAY}/{REPTYEAR}")
+  Current      : 12/08/26
+58	print(f"  Previous     : {REPTPMON}/{REPTPDAY}/{REPTPYEA}")
+  Previous     : 12/07/26
+59	print(f"  Output file  : {OUTPUT_FILE.name}")
+  Output file  : LN1M0812.txt
+60	print("\nStep 2: Resolving input files...")
+
+Step 2: Resolving input files...
+61	def _find_input(directory: Path, stem: str) -> Path:
+62	loan_path  = _find_input(INPUT_LOAN_DIR, f"ln{REPTYEAR}{REPTMON}{REPTDAY}")
+63	    matches = sorted(directory.glob(f"{stem}*"))
+64	    if not matches:
+65	    return matches[0]
+66	loanx_path = _find_input(INPUT_LOAN_DIR, f"ln{REPTPYEA}{REPTPMON}{REPTPDAY}")
+67	cisln_path = _find_input(INPUT_CIS_DIR,  f"cisr1ln{REPTYEAR}{REPTPMON}{REPTPDAY}")
+68	cisdp_path = _find_input(INPUT_CIS_DIR,  f"cisr1ca{REPTYEAR}{REPTPMON}{REPTPDAY}")
+69	print(f"  LOAN  : {loan_path.name}")
+  LOAN  : ln261208.sas7bdat
+70	print(f"  LOANX : {loanx_path.name}")
+  LOANX : ln261207.sas7bdat
+71	print(f"  CISLN : {cisln_path.name}")
+  CISLN : cisr1ln261207.sas7bdat
+72	print(f"  CISDP : {cisdp_path.name}")
+  CISDP : cisr1ca261207.sas7bdat
+73	print("\nStep 3: Converting .sas7bdat into parquet...")
+
+Step 3: Converting .sas7bdat into parquet...
+74	def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str) -> None:
+75	@contextmanager
+76	def temp_parquet(sas_path: Path, tag: str):
+77	def build_cisnm() -> pl.DataFrame:
+78	def build_sasc() -> pl.DataFrame:
+79	def build_sasp() -> pl.DataFrame:
+80	print("\nStep 4: Building CISNM (customer name lookup)...")
+
+Step 4: Building CISNM (customer name lookup)...
+81	cisnm = build_cisnm()
+82	    with temp_parquet(cisdp_path, "CISDP") as cisdp_pq, \
+83	    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+84	        parquet_path = Path(tmp) / f"{tag.lower()}.parquet"
+85	        sas_to_parquet(sas_path, parquet_path, tag)
+86	    print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
+  [CISDP] Converting cisr1ca261207.sas7bdat -> temporary parquet ...
+87	    writer = None
+88	    schema = None
+89	    total = 0
+90	    try:
+91	        for chunk in pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS):
+92	            if ROW_LIMIT and total >= ROW_LIMIT:
+93	            if ROW_LIMIT:
+94	            table = pa.Table.from_pandas(chunk, preserve_index=False)
+95	            if schema is None:
+96	                fields = [
+97	                    for f in table.schema
+98	                    pa.field(f.name, pa.string()) if pa.types.is_null(f.type) else f
+99	                schema = pa.schema(fields)
+100	                table = table.cast(schema, safe=False)
+101	                writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
+102	            writer.write_table(table)
+103	            total += len(chunk)
+104	            del chunk, table
+105	            gc.collect()
+106	                arrays = []
+107	                for field in schema:
+108	                    col = table.column(field.name)
+109	                    if col.type != field.type:
+110	                    arrays.append(col)
+111	                        try:
+112	                            col = col.cast(field.type, safe=False)
+113	                table = pa.Table.from_arrays(arrays, schema=schema)
+114	        if writer is not None:
+115	            writer.close()
+116	    print(f"  [{tag}] Done - {total:,} rows.")
+  [CISDP] Done - 1,225,603 rows.
+117	        yield parquet_path
+118	         temp_parquet(cisln_path, "CISLN") as cisln_pq:
+  [CISLN] Converting cisr1ln261207.sas7bdat -> temporary parquet ...
+  [CISLN] Done - 13,837,764 rows.
+119	        con = duckdb.connect(database=":memory:")
+120	        try:
+121	            return con.execute(f"""
+122	                    FROM read_parquet('{cisdp_pq.as_posix()}')
+123	                    FROM read_parquet('{cisln_pq.as_posix()}')
+124	            con.close()
 Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIMISR01.py", line 55, in <module>
-    RDATE: date = get_batch_date(BATCH_SOURCE)      # actual report date (used for filtering)
-NameError: name 'BATCH_SOURCE' is not defined
+  File "/sas/pythonITD/mis/Job/EIBDLN1M.py", line 418, in <module>
+    cisnm = build_cisnm()
+  File "/sas/pythonITD/mis/Job/EIBDLN1M.py", line 284, in build_cisnm
+    return con.execute(f"""
+_duckdb.BinderException: Binder Error: Referenced column "CUSTNAM1" not found in FROM clause!
+Candidate bindings: "CUSTNAME", "CUSTNO", "CUSTCONSENT", "CUSTCODE", "CISCUSTCD1"
+
+LINE 4:                            CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
+                                        ^
+
+Total time elapsed : 02:37:46
+Program end : 2026/12/09 17:31:27
+
+
+
+
+
