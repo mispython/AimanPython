@@ -149,7 +149,7 @@ def get_sftp_info(host_desc: str):
 # Production Path
 BASE_DIR         = Path("/dwh")
 INPUT_BTBNM_DIR  = BASE_DIR / "ibtrade"
-INPUT_DISPAY_DIR = BASE_DIR / "iln"
+INPUT_DISPAY_DIR = BASE_DIR / "iln_ln"
 INPUT_ISASD_DIR  = Path("/exdwh/host/ln/store_sasdata")
 INPUT_BNM_DIR    = Path("/dwh/dwh_m/tempsource/ln")
 INPUT_LOAN_DIR   = Path("/sas/ln/dwh/enrichment")
@@ -174,6 +174,11 @@ PAGE_SIZE  = 60          # lines per page -- not specified in SAS -> project def
 
 # Report date source (batch control file)
 SOURCE_SYSTEM_CD = "LN"
+
+# Entity filter for the PIBB report -- applied to every input that carries
+# ENTITY_CD (INPUT_BNM_DIR files and INPUT_LOAN_DIR LNCOMM). Written against
+# the alias `src` used by _read_rows().
+PIBB_ENTITY_WHERE = "TRIM(CAST(src.ENTITY_CD AS VARCHAR)) = 'PIBB'"
 
 # SFTP -> Data Report Repository (DRR)   (ask.py: PIBB branch)
 DRR_HOST_DESC   = "Data Report Repository (DRR)"
@@ -250,6 +255,7 @@ REPTMON  = f"{MM:02d}"
 REPTMON1 = f"{MM1:02d}"   # unused later
 REPTMON2 = f"{MM2:02d}"
 REPTYEAR = f"{reptdate.year:04d}"
+REPTYY   = reptdate.strftime("%y")                            # YY   (YEAR2.)
 REPTDAY  = f"{reptdate.day:02d}"  # unused later
 RDATE    = reptdate.strftime("%d/%m/%y")
 
@@ -266,11 +272,10 @@ print(f"  REPTYEAR              : {REPTYEAR}")
 print(f"  RDATE                 : {RDATE}")
 
 # ============================================================================
-# DYNAMIC PHYSICAL INPUT FILES  (deterministic -- built directly from
-# REPTMON/REPTMON2/NOWK)
+# DYNAMIC PHYSICAL INPUT FILES
 # ============================================================================
 # Production Path
-INPUT_BTBNM_IBTRAD_FILE   = INPUT_BTBNM_DIR  / f"ibtrad{REPTMON}{NOWK}.sas7bdat"
+INPUT_BTBNM_IBTRAD_FILE   = INPUT_BTBNM_DIR  / f"ibtrad{REPTMON}{NOWK}{REPTYY}.sas7bdat"
 INPUT_DISPAY_FILE         = INPUT_DISPAY_DIR / f"idispaymth{REPTMON}.sas7bdat"
 INPUT_ISASD_LOAN_FILE     = INPUT_ISASD_DIR  / f"iloan{REPTMON}.sas7bdat"
 INPUT_BNM_LOAN_CUR_FILE   = INPUT_BNM_DIR    / f"loan{REPTMON}{NOWK}.sas7bdat"          # Discriminate by ENTITY_CD = 'PIBB'
@@ -453,18 +458,28 @@ DISPAY_SELECT = _qualify(DISPAY_SELECT)
 LNCOMM_SELECT = _qualify(LNCOMM_SELECT)
 
 print("\nStep 3: Converting (temporary Parquet) and loading inputs...")
+# ISASD / IBTRAD / DISPAY are not entity-split here -- unchanged
 isasd_loan_rows     = _read_sas_rows(INPUT_ISASD_LOAN_FILE,     LOAN_SELECT,   "ISASD_LOAN")
-bnm_loan_cur_rows   = _read_sas_rows(INPUT_BNM_LOAN_CUR_FILE,   LOAN_SELECT,   "BNM_LOAN_CUR")
-bnm_loan_prev_rows  = _read_sas_rows(INPUT_BNM_LOAN_PREV_FILE,  LOAN_SELECT,   "BNM_LOAN_PREV")
-bnm_lnwof_cur_rows  = _read_sas_rows(INPUT_BNM_LNWOF_CUR_FILE,  LOAN_SELECT,   "BNM_LNWOF_CUR")
-bnm_lnwod_cur_rows  = _read_sas_rows(INPUT_BNM_LNWOD_CUR_FILE,  LOAN_SELECT,   "BNM_LNWOD_CUR")
-bnm_lnwof_prev_rows = _read_sas_rows(INPUT_BNM_LNWOF_PREV_FILE, LOAN_SELECT,   "BNM_LNWOF_PREV")
-bnm_lnwod_prev_rows = _read_sas_rows(INPUT_BNM_LNWOD_PREV_FILE, LOAN_SELECT,   "BNM_LNWOD_PREV")
+
+# PIBB report -> only ENTITY_CD = 'PIBB' rows from the BNM loan-family files
+bnm_loan_cur_rows   = _read_sas_rows(INPUT_BNM_LOAN_CUR_FILE,   LOAN_SELECT,   "BNM_LOAN_CUR",
+                                     where_sql=PIBB_ENTITY_WHERE)
+bnm_loan_prev_rows  = _read_sas_rows(INPUT_BNM_LOAN_PREV_FILE,  LOAN_SELECT,   "BNM_LOAN_PREV",
+                                     where_sql=PIBB_ENTITY_WHERE)
+bnm_lnwof_cur_rows  = _read_sas_rows(INPUT_BNM_LNWOF_CUR_FILE,  LOAN_SELECT,   "BNM_LNWOF_CUR",
+                                     where_sql=PIBB_ENTITY_WHERE)
+bnm_lnwod_cur_rows  = _read_sas_rows(INPUT_BNM_LNWOD_CUR_FILE,  LOAN_SELECT,   "BNM_LNWOD_CUR",
+                                     where_sql=PIBB_ENTITY_WHERE)
+bnm_lnwof_prev_rows = _read_sas_rows(INPUT_BNM_LNWOF_PREV_FILE, LOAN_SELECT,   "BNM_LNWOF_PREV",
+                                     where_sql=PIBB_ENTITY_WHERE)
+bnm_lnwod_prev_rows = _read_sas_rows(INPUT_BNM_LNWOD_PREV_FILE, LOAN_SELECT,   "BNM_LNWOD_PREV",
+                                     where_sql=PIBB_ENTITY_WHERE)
+
 ibtrad_rows         = _read_sas_rows(INPUT_BTBNM_IBTRAD_FILE,   IBTRAD_SELECT, "BTBNM_IBTRAD")
 dispay_raw_rows     = _read_sas_rows(INPUT_DISPAY_FILE,         DISPAY_SELECT, "DISPAY")
 # PIBB program -> only ENTITY_CD = 'PIBB' commitment rows
 lncomm_rows         = _read_sas_rows(INPUT_LOAN_LNCOMM_FILE,    LNCOMM_SELECT, "LNCOMM",
-                                     where_sql="TRIM(CAST(src.ENTITY_CD AS VARCHAR)) = 'PIBB'")
+                                     where_sql=PIBB_ENTITY_WHERE)
 print(f"  ISASD LOAN rows: {len(isasd_loan_rows):,}   BNM LOAN(cur) rows: {len(bnm_loan_cur_rows):,}")
 print(f"  IBTRAD rows: {len(ibtrad_rows):,}   DISPAY rows: {len(dispay_raw_rows):,}   LNCOMM(PIBB) rows: {len(lncomm_rows):,}")
 
