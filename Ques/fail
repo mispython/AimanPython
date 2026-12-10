@@ -40,4 +40,21 @@ del lncomm_all, _note_keys
 
 
 
-Update the docstring. In input #10, replace LNCOMM with ENRH_LN_NOTE_D{REPTDAY} and STG_LN_COMTFILE
+10. enrh_ln_note_d{REPTDAY}.sas7bdat   (LN_ENRH.ENRH_LN_NOTE_D&REPTDAY)
+    Filtered to ENTITY_CD = 'PIBB'. Only ACCTNO and COMMNO are used, to decide
+    which commitments belong to PIBB.
+    stg_ln_comtfile.sas7bdat           (STG.STG_LN_COMTFILE)
+    Fixed filename, no ENTITY_CD. Supplies ACCTNO, COMMNO, CUSEDAMT. A row is
+    kept if its (ACCTNO, COMMNO) is in the PIBB note keys; otherwise it is kept
+    only if ACCTNO is in 2900000000-2999999999 or 8900000000-8999999999.
+    (Replaces the former LOAN.LNCOMM / enrh_ln_comm_d{REPTDAY} input.)
+
+
+
+
+# ENTITY_CD (INPUT_BNM_DIR files and the INPUT_LOAN_DIR LN_NOTE file). Written against
+
+
+
+
+# STEP 3: CONVERT .SAS7BDAT INTO TEMPORARY .PARQUET
