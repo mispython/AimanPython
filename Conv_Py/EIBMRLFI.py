@@ -5,82 +5,28 @@ Purpose : Islamic FISS - New Liquidity Framework report (BNM regulatory
           liquidity BNMCODE detail + PROC PRINT listing + PROC TABULATE
           customer-deposit-distribution report).
 
+Called by EIBMLIQI (%INC PGM(EIBMRLFI)). All inputs arrive as temporary Parquet
+files converted by EIBMLIQI (ENTITY_CD != 'PIBB' already applied where required),
+plus the in-memory BNM_SAVG / BNM_CURN built by DALWPBBD. The output file path is
+declared by EIBMLIQI. KALMLIQI is driven from here via KALMLIQI.main().
+
 Dependency:
-    PBBLNFMT.py -> format_liqpfmt (LIQPFMT. is the only traceable PUT()
-                   call against PBBLNFMT in this program body).
-    PBBDPFMT.py -> fddenom_format (FDDENOM.), fdprod_format (FDPROD.) --
-                   the only two traceable PUT() calls against PBBDPFMT.
-    PBBELF.py   -> %INC PGM(PBBELF) is present in the original SYSIN, but
-                   no PUT(var,fmt.) call against any PBBELF format/table
-                   (EL/ELI BNMCODE lookups, branch mappings, etc.) appears
-                   anywhere in this program body. Left as a commented
-                   placeholder, never imported, per project convention:
-                   # from PBBELF import ...  (no direct invocation found)
-    DALWPBBD.py -> imported for its module-level BNM_SAVG / BNM_CURN
-                   DataFrames (SAP.PBB.MNITB savings/current, already
-                   BNMCODE/AMTIND-formatted), matching the JCL sequence
-                   %INC PGM(DALWPBBD); %INC PGM(EIBMRLFI);
-    KALMLIQI.py -> called via KALMLIQI.main(...) for the KAPITI PART 1/2/3
-                   BNMCODE detail (%INC PGM(KALMLIQI) equivalent).
-
-============================================================================
-PHYSICAL INPUT DATASETS  (each cached to Parquet independently)
-============================================================================
-1. BNM1.LOAN&REPTMON&NOWK  (loan master, RM-denominated + Islamic subset)
-   File : loan<REPTMON><NOWK>.sas7bdat  (deterministic REPTMON+NOWK name)
-   Path : INPUT_LOAN_FILE
-   Cols used : ACCTNO, NOTENO, AMTIND, PAIDIND, PRODCD, PRODUCT, CUSTCD,
-               ACCTYPE, BALANCE, COMMNO, APPRLIM2, BLDATE, EXPRDATE,
-               PAYFREQ, ISSDTE, PAYAMT, LOANSTAT, UNDRAWN, APPRDATE
-
-2. FD.FD  (fixed deposit certificate extract, fixed name -- no date token)
-   File : fd.sas7bdat
-   Path : INPUT_FD_FILE
-   Cols used : INTPLAN, CURBAL, CUSTCD, MATDATE, OPENIND
-
-3. DEPOSIT.CURRENT  (current-account extract, read directly here -- a
-   separate physical read from BNM.CURN built by DALWPBBD.py)
-   File : current.sas7bdat
-   Path : INPUT_CURRENT_FILE
-   Cols used : PRODUCT, CUSTCODE, CURBAL
-
-4. LOAN.LNCOMM  (loan-commitment linkage, used only to establish the
-   ACCTNO/COMMNO merge boundary in the undrawn-portion logic below)
-   File : lncomm.sas7bdat
-   Path : INPUT_LNCOMM_FILE
-   Cols used : ACCTNO, COMMNO
-
-============================================================================
-IN-MEMORY INPUTS (from DALWPBBD.py, produced when %INC-equivalent import
-runs; not re-read from Parquet since they are already in scope)
-============================================================================
-- DALWPBBD.BNM_SAVG  -> equivalent of BNM.SAVG&REPTMON&NOWK
-- DALWPBBD.BNM_CURN  -> equivalent of BNM.CURN&REPTMON&NOWK
-
-============================================================================
-OUTPUT
-============================================================================
-//SASLIST DD DSN=SAP.PBB.LIQP.ISLM(+1) -- a GDG (new generation each run),
-DCB=(RECFM=FB,LRECL=133). RECFM=FB (not FBA) means NO ASA carriage-control
-byte per project convention; page breaks use a form-feed character instead.
-PAGESIZE is not specified in the SAS source -> default 60 lines/page.
-Since the GDG name carries an implicit new-generation date, the Python
-output filename is date-stamped via output_date.build_output_file().
+    PBBLNFMT.py     -> format_liqpfmt (LIQPFMT.)
+    PBBDPFMT.py     -> fddenom_format (FDDENOM.), fdprod_format (FDPROD.)
+    PBBELF.py       -> %INC PGM(PBBELF) is present in the original SYSIN, but no
+                       PUT(var,fmt.) call against any PBBELF format appears in this
+                       program body (boilerplate include only, not imported).
+    KALMLIQI.py     -> %INC PGM(KALMLIQI) equivalent, called via KALMLIQI.main().
 """
 
 import gc
-from pathlib import Path
 from datetime import date, timedelta
+from pathlib import Path
 
 import duckdb
-import pandas as pd
 import polars as pl
-import pyarrow as pa
-import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
-from output_date import build_output_file
-from PBBLNFMT_AII import format_liqpfmt
+from PBBLNFMT import format_liqpfmt
 from PBBDPFMT import fddenom_format, fdprod_format
 # from PBBELF import ...   # %INC PGM(PBBELF) in SAS source, but no direct
 #                          # PUT(var,fmt.) call against any PBBELF format
@@ -88,52 +34,9 @@ from PBBDPFMT import fddenom_format, fdprod_format
 #                          # boilerplate include only, intentionally not a
 #                          # live import (per project convention).
 
-import DALWPBBD           # %INC PGM(DALWPBBD) equivalent -- module-level
-                          # execution builds BNM_SAVG / BNM_CURN / BNM_DEPT.
 import KALMLIQI           # %INC PGM(KALMLIQI) equivalent -- driven via
-                          # KALMLIQI.main() below with this program's
-                          # REPTDATE/RPYR/RPMTH/RPDAY/RD_DAYS/REPTMON/NOWK.
+                          # KALMLIQI.main() below.
 
-# ============================================================================
-# PATH CONFIGURATION
-# ============================================================================
-# Production Path
-BASE_DIR           = Path("/sas")
-INPUT_MAIN_FD_DIR  = BASE_DIR / "deposit/dwh/integration"
-INPUT_FD_DIR       = BASE_DIR / "deposit/dwh/enrichment"
-INPUT_CURRENT_DIR  = BASE_DIR / "deposit/dwh/integration"
-INPUT_LNCOMM_DIR   = BASE_DIR / "ln/dwh/enrichment"
-INPUT_LOAN_DIR     = Path("/dwh/dwh_m/tempsource/ln")
-
-INPUT_MAIN_FD_FILE = INPUT_MAIN_FD_DIR / f"intg_dp_acct_fd_d{REPTDAY}.sas7bdat"         # Carry ENTITY_CD =! 'PIBB' and ACCTNO
-INPUT_FD_FILE      = INPUT_FD_DIR      / f"enrh_dp_fd_cert_d{REPTDAY}.sas7bdat"         # Don't have ENTITY_CD. Merge with MAIN_FD
-INPUT_CURRENT_FILE = INPUT_CURRENT_DIR / f"intg_dp_acct_current_d{REPTDAY}.sas7bdat"    # Filter by ENTIITY_CD =! 'PIBB'
-INPUT_LNCOMM_FILE  = INPUT_LNCOMM_DIR  / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"            # Filter by ENTIITY_CD =! 'PIBB'
-INPUT_LOAN_FILE    = INPUT_LOAN_DIR    / f"loan{REPTMON}{NOWK}.sas7bdat"                # Filter by ENTIITY_CD =! 'PIBB'
-
-OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBMLIQI")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-# # Testing Path
-# BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-# STG_DIR = Path("/stgsrcsys/host/uat/AII")
-
-# INPUT_LOAN_DIR     = STG_DIR / "sasdata"
-# INPUT_FD_DIR       = STG_DIR / "from_dwh"
-# INPUT_CURRENT_DIR  = STG_DIR / "from_dwh"
-# INPUT_LNCOMM_DIR   = STG_DIR / "sasdata"
-
-# INPUT_FD_FILE      = INPUT_FD_DIR      / "fdcd09126.sas7bdat"
-# INPUT_CURRENT_FILE = INPUT_CURRENT_DIR / "ca09126.sas7bdat"
-# INPUT_LNCOMM_FILE  = INPUT_LNCOMM_DIR  / "enrh_ln_comm_d08.sas7bdat"
-
-# CACHE_DIR = BASE_DIR / "input" / "cache" / "EIBMLIQI"
-# CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-# OUTPUT_DIR = BASE_DIR / "output" / "EIBMLIQI"
-# OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-CHUNK_ROWS = 500_000
 PAGE_SIZE = 60      # PAGESIZE not specified in SAS source -> default
 LINE_WIDTH = 132    # LRECL=133 (RECFM=FB, no ASA byte -- 132 data cols)
 EPOCH_SENTINEL = date(1960, 1, 1)   # SAS date 0 -- "BLDATE not yet set"
@@ -183,11 +86,9 @@ def remmth(matdt: date, rpyr: int, rpmth_: int, rpday: int, rd_days: list) -> fl
 
 
 class _DclVars:
-    """%DCLVAR's RETAINed LDAY (D1-D12) array. D2 (Feb) starts at 31 (a
-    bug -- there is no explicit 28-day default, only the leap-year 29
-    override inside %NXTBLDT) and is mutated in place exactly as SAS
-    RETAIN does: once a leap year is seen, D2 stays 29 for the remainder
-    of the run. Preserved verbatim."""
+    """%DCLVAR's RETAINed LDAY (D1-D12) array. D2 (Feb) starts at 31 as in the
+    SAS RETAIN statement and is reset to 29 (leap year) or 28 (otherwise) every
+    time %NXTBLDT meets February, exactly as the SAS IF/ELSE does."""
 
     def __init__(self):
         self.lday = [31, 31, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -199,8 +100,8 @@ def _nxtbldt(bldate: date, issdte: date, payfreq, freq, dcl: _DclVars) -> date:
         dd = bldate.day + 14
         mm = bldate.month
         yy = bldate.year
-        if mm == 2 and yy % 4 == 0:
-            dcl.lday[1] = 29
+        if mm == 2:
+            dcl.lday[1] = 29 if yy % 4 == 0 else 28
         if dd > dcl.lday[mm - 1]:
             dd = dd - dcl.lday[mm - 1]
             mm += 1
@@ -215,8 +116,8 @@ def _nxtbldt(bldate: date, issdte: date, payfreq, freq, dcl: _DclVars) -> date:
             mm -= 12
             yy += 1
 
-    if mm == 2 and yy % 4 == 0:
-        dcl.lday[1] = 29
+    if mm == 2:
+        dcl.lday[1] = 29 if yy % 4 == 0 else 28
     if dd > dcl.lday[mm - 1]:
         dd = dcl.lday[mm - 1]
 
@@ -233,59 +134,6 @@ def _parse_yyyymmdd(value) -> date:
     8-digit YYYYMMDD integer."""
     s = f"{int(value):08d}"
     return date(int(s[0:4]), int(s[4:6]), int(s[6:8]))
-
-
-# ============================================================================
-# CACHE HELPER: STREAM .sas7bdat -> PARQUET (EIBDLN1M.py pattern)
-# ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
-
-def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    writer = None
-    schema = None
-    total = 0
-
-    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
-    for chunk in reader:
-        if schema is None:
-            fields = []
-            for col, dtype in chunk.dtypes.items():
-                if dtype == "object":
-                    pa_type = pa.string()
-                elif pd.api.types.is_integer_dtype(dtype):
-                    pa_type = pa.int64()
-                elif pd.api.types.is_float_dtype(dtype):
-                    pa_type = pa.float64()
-                else:
-                    pa_type = pa.from_numpy_dtype(dtype)
-                fields.append(pa.field(col, pa_type))
-            schema = pa.schema(fields)
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-
-        table = pa.Table.from_pandas(chunk, schema=schema, preserve_index=False)
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
-
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done - {total:,} rows cached.")
-
-
-def _load_cached(sas_path: Path, tag: str) -> Path:
-    cache_path = CACHE_DIR / f"{sas_path.stem}.parquet"
-    if _cache_is_fresh(sas_path, cache_path):
-        print(f"  [{tag}] Cache fresh - skipping conversion.")
-    else:
-        _sas_to_parquet(sas_path, cache_path, tag)
-    return cache_path
 
 
 # ============================================================================
@@ -383,7 +231,6 @@ def build_note_rows(loan_df: pl.DataFrame, reptdate, rpyr, rpmth_, rpday, rd_day
 
 # ============================================================================
 # STEP: FD -- fixed deposit BNMCODE detail
-# (MATURE_DT example: 25MAR2027:00:00:00)
 # ============================================================================
 def build_fd_rows(fd_cache: Path, reptdate, rpyr, rpmth_, rpday, rd_days) -> list:
     con = duckdb.connect(":memory:")
@@ -392,7 +239,7 @@ def build_fd_rows(fd_cache: Path, reptdate, rpyr, rpmth_, rpday, rd_days) -> lis
             CAST(INT_PLAN       AS INTEGER) AS INTPLAN,
             CAST(CURR_BAL       AS DOUBLE) AS CURBAL,
             CAST(CUSTOMER_CD    AS INTEGER) AS CUSTCD,
-            CAST(MATURE_DT      AS BIGINT) AS MATDATE,
+            CAST(MATURE_DT      AS DATE) AS MATDATE,
             CAST(OPEN_IND       AS VARCHAR) AS OPENIND
         FROM read_parquet('{fd_cache.as_posix()}')
     """).pl()
@@ -409,9 +256,9 @@ def build_fd_rows(fd_cache: Path, reptdate, rpyr, rpmth_, rpday, rd_days) -> lis
             continue
         custcd = r["CUSTCD"]
         cust = "08" if custcd in (77, 78, 95, 96) else "09"
-        matdt = _parse_yyyymmdd(r["MATDATE"])
+        matdt = r["MATDATE"]    # MATURE_DT is a datetime (e.g. 25MAR2027:00:00:00)
 
-        if r["OPENIND"] == "D" or (matdt - reptdate).days < 8:
+        if r["OPENIND"] == "D" or matdt is None or (matdt - reptdate).days < 8:
             remmth_val = 0.1
         else:
             remmth_val = remmth(matdt, rpyr, rpmth_, rpday, rd_days)
@@ -626,7 +473,7 @@ def _render_note_print(note_df: pl.DataFrame, rdate: str) -> list:
         amtusd = r["AMTUSD"] or 0.0
         amtsgd = r["AMTSGD"] or 0.0
         lines.append(
-            f"{i:>5} {r['BNMCODE']:<14} {amount:>17,.2f} {amtusd:>17,.2f} {amtsgd:>17,.2f}"
+            f"{i:>5} {r['BNMCODE']:<14} {amount:>17.2f} {amtusd:>17.2f} {amtsgd:>17.2f}"
         )
         lines_on_page += 1
     return lines
@@ -660,9 +507,9 @@ def _render_suppl_tabulate(suppl_df: pl.DataFrame, rdate: str) -> list:
             name = r["NAME"] or ""
             amount = r["AMOUNT"] or 0.0
             total += amount
-            lines.append(f"{name:<{name_width}}|{amount:>{val_width},.2f}")
+            lines.append(f"{name:<{name_width}}|{amount:>{val_width}.2f}")
         lines.append("-" * (name_width + 1 + val_width))
-        lines.append(f"{'TOTAL':<{name_width}}|{total:>{val_width},.2f}")
+        lines.append(f"{'TOTAL':<{name_width}}|{total:>{val_width}.2f}")
         lines.append("")
     return lines
 
@@ -670,37 +517,23 @@ def _render_suppl_tabulate(suppl_df: pl.DataFrame, rdate: str) -> list:
 # ============================================================================
 # MAIN ENTRY POINT
 # ============================================================================
-def main() -> None:
+def main(reptdate: date, loan_cache: Path, fd_cache: Path, current_cache: Path,
+         lncomm_cache: Path, k1_cache: Path, k3_cache: Path,
+         bnm_savg: pl.DataFrame, bnm_curn: pl.DataFrame, output_file: Path) -> None:
     # ------------------------------------------------------------------
-    # STEP 0: REPORT DATE / NOWK (exact-day match, matching original SAS
-    # SELECT(DAY(REPTDATE)) -- no reptdate.parquet exists)
+    # STEP 0: REPORT DATE COMPONENTS (reptdate supplied by EIBMLIQI from
+    # ctl_dwh_batch_dttm, SOURCE_SYSTEM_CD = 'SAS')
     # ------------------------------------------------------------------
-    print("Step 0: Deriving report date...")
-    reptdate_values = get_reptdate_values(year_format="%Y")
-    reptdate = reptdate_values.reptdate
-
-    day_ = reptdate.day
-    nowk = "1" if day_ == 8 else "2" if day_ == 15 else "3" if day_ == 22 else "4"
-    reptyear = reptdate.strftime("%Y")
-    reptmon = reptdate.strftime("%m")
-    reptday = reptdate.strftime("%d")
+    print("Step 0: Report date components...")
     rdate = reptdate.strftime("%d/%m/%y")
-
     rpyr, rpmth_, rpday = reptdate.year, reptdate.month, reptdate.day
     rd_days = build_rd_days(rpyr)
-
-    print(f"  RDATE: {rdate}   REPTMON: {reptmon}   NOWK: {nowk}")
+    print(f"  RDATE: {rdate}")
 
     # ------------------------------------------------------------------
-    # STEP 1: RESOLVE & CACHE INPUT FILES
+    # STEP 1: INPUTS -- temporary Parquet files converted once by EIBMLIQI
     # ------------------------------------------------------------------
-    print("\nStep 1: Caching input SAS datasets to Parquet...")
-    # loan_sas = INPUT_LOAN_DIR / f"loan{reptmon}{nowk}.sas7bdat"       # Prod file
-    loan_sas = INPUT_LOAN_DIR / f"loan091.sas7bdat"                     # Test file
-    loan_cache = _load_cached(loan_sas, "LOAN")
-    fd_cache = _load_cached(INPUT_FD_FILE, "FD")
-    current_cache = _load_cached(INPUT_CURRENT_FILE, "CURRENT")
-    lncomm_cache = _load_cached(INPUT_LNCOMM_FILE, "LNCOMM")
+    print("\nStep 1: Using temporary Parquet inputs supplied by EIBMLIQI...")
 
     # ------------------------------------------------------------------
     # STEP 2: LOAD LOAN DATASET (common AMTIND/PAIDIND filter shared by
@@ -751,7 +584,7 @@ def main() -> None:
     print(f"  NOTE rows: {len(note_df):,}")
 
     # ------------------------------------------------------------------
-    # STEP 4: FD -- fixed deposit BNMCODE detail
+    # STEP 4: FD -- fixed deposit BNMCODE detail (PBB rows only)
     # ------------------------------------------------------------------
     print("\nStep 4: Building FD...")
     fd_rows = build_fd_rows(fd_cache, reptdate, rpyr, rpmth_, rpday, rd_days)
@@ -761,11 +594,11 @@ def main() -> None:
     print(f"  FD rows: {len(fd_df):,}")
 
     # ------------------------------------------------------------------
-    # STEP 5: SA / CA -- from DALWPBBD.BNM_SAVG / DALWPBBD.BNM_CURN
+    # STEP 5: SA / CA -- from DALWPBBD BNM_SAVG / BNM_CURN
     # ------------------------------------------------------------------
     print("\nStep 5: Building SA / CA (from DALWPBBD)...")
-    sa_df = build_sa_rows(DALWPBBD.BNM_SAVG)
-    ca_df = build_ca_rows(DALWPBBD.BNM_CURN)
+    sa_df = build_sa_rows(bnm_savg)
+    ca_df = build_ca_rows(bnm_curn)
     print(f"  SA rows: {len(sa_df):,}   CA rows: {len(ca_df):,}")
 
     # ------------------------------------------------------------------
@@ -827,8 +660,9 @@ def main() -> None:
     print("\nStep 9: Running KALMLIQI (KAPITI items)...")
     inst = "PBB"
     kalmliqi_result = KALMLIQI.main(
+        k1_cache=k1_cache, k3_cache=k3_cache,
         reptdate=reptdate, rpyr=rpyr, rpmth=rpmth_, rpday=rpday, rd_days=rd_days,
-        reptmon=reptmon, nowk=nowk, inst=inst,
+        inst=inst,
     )
     ktbl = kalmliqi_result["ktbl"]
     k1tbl_summary = kalmliqi_result["k1tbl_summary"]
@@ -852,21 +686,18 @@ def main() -> None:
     # report_lines.append("\f")
     # report_lines += _render_suppl_tabulate(suppl, rdate)
 
-    output_path = build_output_file(OUTPUT_DIR, "EIBMRLFI_LIQP_ISLM", date_format="ddmmyy")
-    output_file = output_path.with_suffix(".txt")
-
     with open(output_file, "w", encoding="latin1") as fh:
         for ln in report_lines:
             fh.write(ln + "\n")
 
     print(f"\nOutput written : {output_file}")
     print(f"Total lines    : {len(report_lines):,}")
-    # print("\n--- Report preview (first 30 lines) ---")
-    # for ln in report_lines[:30]:
-    #     print(ln)
+    print("\n--- Report output ---")
+    for ln in report_lines:
+        print(ln)
 
     print("\nEIBMRLFI complete.")
 
 
 if __name__ == "__main__":
-    main()
+    print("EIBMRLFI is driven by EIBMLIQI.py (it needs the converted inputs and DALWPBBD output).")
