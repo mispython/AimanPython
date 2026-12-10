@@ -1,33 +1,73 @@
-import calendar
-from datetime import date, datetime, timedelta
+INPUT_LNNOTE_DIR       = Path("/sas/ln/dwh/enrichment")   # LN_ENRH library (ENRH_LN_NOTE_D&REPTDAY)
+INPUT_LNSTG_DIR        = Path("/sas/ln/dwh/staging")      # STG library (STG_LN_COMTFILE)
 
 
 
 
-def get_report_date() -> date:
-    """REPTDATE equivalent, derived from the batch control file date.
+    ("LNNOTE",     True),    # ENRH_LN_NOTE: ENTITY_CD NE 'PIBB' applied while converting
+    ("LNCOMTFILE", False),   # STG_LN_COMTFILE: no ENTITY_CD column
 
-    The batch date lags the actual report date, so it is mapped by date range
-    (not by an exact day) to the report date that the weekly datasets are keyed to:
-      - day 1 to 7                  -> NOWK 4: last day of the previous month
-      - day 8 to 14                 -> NOWK 1: 8th of the same month
-      - day 15 to 21                -> NOWK 2: 15th of the same month
-      - day 22 to before month end  -> NOWK 3: 22nd of the same month
-      - last day of the month       -> NOWK 4: the batch date itself
-    The returned date drives NOWK, the dated input files, the report title date
-    and the output filename.
+
+
+
+        "LNNOTE":     INPUT_LNNOTE_DIR / f"enrh_ln_note_d{reptday}.sas7bdat",
+        "LNCOMTFILE": INPUT_LNSTG_DIR / "stg_ln_comtfile.sas7bdat",
+
+
+
+
+# ============================================================
+# LNCOMM: BUILD FROM LN_NOTE (PBB) + LN_COMTFILE
+# ============================================================
+def build_lncomm_parquet(lnnote_parquet: Path, comtfile_parquet: Path,
+                         out_parquet: Path) -> None:
+    """LNCOMM equivalent. enrh_ln_comm has no ENTITY_CD, so LNCOMM is built as:
+      LNNOTE  : ln_note (PIBB already excluded during conversion), ACCTNO/COMMNO,
+                NODUPKEY by ACCTNO COMMNO (SELECT DISTINCT).
+      LNCOMM  : ln_comtfile, ACCTNO/COMMNO/CUSEDAMT.
+      MERGE   : keep an LNCOMM row when it matches LNNOTE (A AND B), or when it has
+                no match and ACCTNO is in 2000000000-2899999999 or
+                8000000000-8899999999 (A AND NOT B). Rows only in LNNOTE are dropped.
     """
-    batch_dt = datetime.strptime(get_batch_date_dwh(BATCH_SOURCE), "%Y-%m-%d %H:%M:%S")
-    batch_date = batch_dt.date()
-    last_day = calendar.monthrange(batch_date.year, batch_date.month)[1]
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT c.ACCTNO, c.COMMNO, c.CUSEDAMT
+                FROM (
+                    SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                           CAST(COMMNO   AS INTEGER) AS COMMNO,
+                           CAST(CUSEDAMT AS DOUBLE)  AS CUSEDAMT
+                    FROM read_parquet('{comtfile_parquet.as_posix()}')
+                ) AS c
+                LEFT JOIN (
+                    SELECT DISTINCT CAST(ACCTNO AS BIGINT)  AS ACCTNO,
+                                    CAST(COMMNO AS INTEGER) AS COMMNO
+                    FROM read_parquet('{lnnote_parquet.as_posix()}')
+                ) AS n
+                  ON c.ACCTNO = n.ACCTNO AND c.COMMNO = n.COMMNO
+                WHERE n.ACCTNO IS NOT NULL
+                   OR c.ACCTNO BETWEEN 2000000000 AND 2899999999
+                   OR c.ACCTNO BETWEEN 8000000000 AND 8899999999
+            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
 
-    if batch_date.day <= 7:
-        # Day before the 1st = last day of the previous month (also handles January).
-        return batch_date.replace(day=1) - timedelta(days=1)
-    if batch_date.day == last_day:
-        return batch_date
-    if batch_date.day <= 14:
-        return batch_date.replace(day=8)
-    if batch_date.day <= 21:
-        return batch_date.replace(day=15)
-    return batch_date.replace(day=22)
+
+
+
+            build_cisdp_parquet(parquet["CISDP_SA"], parquet["CISDP_FD"], cisdp_all)
+
+            # LNCOMM = ln_comtfile restricted via ln_note (PBB), per ENTITY_CD rule
+            lncomm_pbb = tmp_dir / "lncomm.parquet"
+            build_lncomm_parquet(parquet["LNNOTE"], parquet["LNCOMTFILE"], lncomm_pbb)
+
+
+
+
+                lncomm_cache=lncomm_pbb,
+
+
+
+
