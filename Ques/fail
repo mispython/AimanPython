@@ -1,136 +1,43 @@
-def build_cisnm() -> pl.DataFrame:
-    with temp_parquet(cisdp_path, "CISDP") as cisdp_pq, \
-         temp_parquet(cisln_path, "CISLN") as cisln_pq:
-        con = duckdb.connect(database=":memory:")
-        try:
-            return con.execute(f"""
-                WITH combined AS (
-                    SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                           CAST(CUSTNAME AS VARCHAR) AS CUSTNAME,
-                           CAST(SECCUST  AS VARCHAR) AS SECCUST
-                    FROM read_parquet('{cisdp_pq.as_posix()}')
-                    UNION ALL
-                    SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                           CAST(CUSTNAME AS VARCHAR) AS CUSTNAME,
-                           CAST(SECCUST  AS VARCHAR) AS SECCUST
-                    FROM read_parquet('{cisln_pq.as_posix()}')
-                ),
-                ranked AS (
-                    SELECT *,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY ACCTNO
-                               ORDER BY SECCUST NULLS FIRST, CUSTNAME NULLS FIRST
-                           ) AS rn
-                    FROM combined
-                )
-                SELECT ACCTNO, CUSTNAME, SECCUST FROM ranked WHERE rn = 1
-            """).pl()
-        finally:
-            con.close()
+INPUT_STG_DIR          = Path("/sas/ln/dwh/staging")
+INPUT_LN_NOTE_FILE     = INPUT_LOAN_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"   # ENTITY_CD = 'PIBB'
+INPUT_LN_COMTFILE_FILE = INPUT_STG_DIR  / "stg_ln_comtfile.sas7bdat"            # fixed name, no entity column
 
 
 
 
-================================================
-
-import pyreadstat
-
-
-
-
-# pyreadstat re-positions the reader for every chunk, so fewer, larger chunks are faster.
-CHUNK_ROWS   = 2_000_000
-READ_WORKERS = 1                                      # >1 reads chunks in parallel (uses more memory)
-ROW_LIMIT    = int(os.environ.get("ROW_LIMIT", 0))   # 0 = no limit (test mode via env)
-
-# Only the columns the report actually uses are read from each .sas7bdat file.
-CIS_COLUMNS   = ["ACCTNO", "CUSTNAME", "SECCUST"]
-LOAN_COLUMNS  = ["ACCTNO", "BRANCH", "PRODUCT", "APPRLIMT", "APPRLIM2", "BALANCE"]
-LOANX_COLUMNS = ["ACCTNO", "BRANCH", "PRODUCT", "APPRLIMT", "BALANCE"]
+LNNOTE_SELECT = "CAST(ACCTNO AS BIGINT) AS ACCTNO, CAST(COMMNO AS DOUBLE) AS COMMNO"
+LNCOMM_SELECT = (
+    "CAST(ACCTNO AS BIGINT) AS ACCTNO, CAST(COMMNO AS DOUBLE) AS COMMNO, "
+    "CAST(CUSEDAMT AS DOUBLE) AS CUSEDAMT"
+)
+LNNOTE_SELECT = _qualify(LNNOTE_SELECT)
+LNCOMM_SELECT = _qualify(LNCOMM_SELECT)
 
 
 
 
-def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str, columns=None) -> None:
-    """Convert a large .sas7bdat to Parquet in streaming chunks (only *columns* if given)."""
-    print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
-    writer = None
-    schema = None
-    total = 0
+# DATA LNNOTE; SET LN_ENRH.ENRH_LN_NOTE_D&REPTDAY; IF ENTITY_CD EQ 'PIBB'; KEEP ACCTNO COMMNO;
+# PROC SORT NODUPKEY BY ACCTNO COMMNO  -> a set of keys gives the same de-duplication
+lnnote_rows = _read_sas_rows(INPUT_LN_NOTE_FILE, LNNOTE_SELECT, "LN_NOTE",
+                             where_sql=PIBB_ENTITY_WHERE)
+_note_keys = {(r["ACCTNO"], r["COMMNO"]) for r in lnnote_rows}
+del lnnote_rows
 
-    try:
-        chunks = pyreadstat.read_file_in_chunks(
-            pyreadstat.read_sas7bdat,
-            str(sas_path),
-            chunksize=CHUNK_ROWS,
-            limit=ROW_LIMIT,
-            multiprocess=READ_WORKERS > 1,
-            num_processes=READ_WORKERS,
-            encoding="latin1",
-            usecols=columns,
-        )
-        for chunk, _meta in chunks:
-            table = pa.Table.from_pandas(chunk, preserve_index=False)
+# DATA LNCOMM; SET STG.STG_LN_COMTFILE; KEEP ACCTNO COMMNO CUSEDAMT;
+lncomm_all = _read_sas_rows(INPUT_LN_COMTFILE_FILE, LNCOMM_SELECT, "LN_COMTFILE")
 
-            if schema is None:
-                # Never lock a 'null' type from a chunk that was blank for a text column
-                fields = [
-                    pa.field(f.name, pa.string()) if pa.types.is_null(f.type) else f
-                    for f in table.schema
-                ]
-                schema = pa.schema(fields)
-                table = table.cast(schema, safe=False)
-                writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
-            else:
-                arrays = []
-                for field in schema:
-                    col = table.column(field.name)
-                    if col.type != field.type:
-                        try:
-                            col = col.cast(field.type, safe=False)
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"[{tag}] Cannot cast '{field.name}' from {col.type} "
-                                f"to {field.type}: {exc}"
-                            ) from exc
-                    arrays.append(col)
-                table = pa.Table.from_arrays(arrays, schema=schema)
+# MERGE LNCOMM(IN=A) LNNOTE(IN=B): A AND B -> keep;
+# A AND NOT B -> keep only for the two ACCTNO ranges
+def _keep_comm(r):
+    if (r["ACCTNO"], r["COMMNO"]) in _note_keys:
+        return True
+    a = r["ACCTNO"]
+    return a is not None and (2900000000 <= a <= 2999999999 or 8900000000 <= a <= 8999999999)
 
-            writer.write_table(table)
-            total += len(chunk)
-            del chunk, table
-            gc.collect()
-    finally:
-        if writer is not None:
-            writer.close()
-
-    print(f"  [{tag}] Done - {total:,} rows.")
-
-
-@contextmanager
-def temp_parquet(sas_path: Path, tag: str, columns=None):
-    """Yield the path of a temporary Parquet copy of *sas_path*; removed on exit."""
-    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
-        parquet_path = Path(tmp) / f"{tag.lower()}.parquet"
-        sas_to_parquet(sas_path, parquet_path, tag, columns)
-        yield parquet_path
+lncomm_rows = [r for r in lncomm_all if _keep_comm(r)]
+del lncomm_all, _note_keys
 
 
 
 
-    with temp_parquet(cisdp_path, "CISDP", CIS_COLUMNS) as cisdp_pq, \
-         temp_parquet(cisln_path, "CISLN", CIS_COLUMNS) as cisln_pq:
-
-
-
-
-    with temp_parquet(loan_path, "LOAN", LOAN_COLUMNS) as loan_pq:
-
-
-
-
-    with temp_parquet(loanx_path, "LOANX", LOANX_COLUMNS) as loanx_pq:
-
-
-
-
+Update the docstring. In input #10, replace LNCOMM with ENRH_LN_NOTE_D{REPTDAY} and STG_LN_COMTFILE
