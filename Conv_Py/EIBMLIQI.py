@@ -72,15 +72,16 @@ CHUNK_ROWS = 500_000
 
 # (input tag, exclude ENTITY_CD = 'PIBB' while converting)
 CONVERSIONS = [
-    ("LOAN",    True),
-    ("MAIN_FD", False),   # carries ENTITY_CD + ACCTNO; used only to filter FD
-    ("FD",      False),   # no ENTITY_CD column; filtered through MAIN_FD by ACCTNO
-    ("SAVING",  True),
-    ("CURRENT", True),
-    ("CISDP",   False),   # customer-number lookup joined onto already filtered rows
-    ("LNCOMM",  True),
-    ("K1TBL",   False),   # KAPITI (BNMK) -- no ENTITY_CD filter
-    ("K3TBL",   False),   # KAPITI (BNMK) -- no ENTITY_CD filter
+    ("LOAN",     True),
+    ("MAIN_FD",  False),   # carries ENTITY_CD + ACCTNO; used only to filter FD
+    ("FD",       False),   # no ENTITY_CD column; filtered through MAIN_FD by ACCTNO
+    ("SAVING",   True),
+    ("CURRENT",  True),
+    ("CISDP_SA", False),   # CISBEXT part 1 (savings/current) -- combined with CISDP_FD
+    ("CISDP_FD", False),   # CISBEXT part 2 (fixed deposit)   -- combined with CISDP_SA
+    ("LNCOMM",   True),
+    ("K1TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
+    ("K3TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
 ]
 
 
@@ -241,6 +242,31 @@ def build_pbb_fd_parquet(main_fd_parquet: Path, fd_parquet: Path, out_parquet: P
 
 
 # ============================================================
+# CISDP: COMBINE cisr1sa + cisr1fd INTO ONE CISBEXT DATASET
+# ============================================================
+def build_cisdp_parquet(cisdp_sa_parquet: Path, cisdp_fd_parquet: Path,
+                        out_parquet: Path) -> None:
+    """SAP.PBB.CRM.CISBEXT (CISDP) is supplied as two files: cisr1sa and cisr1fd.
+    Stack them (UNION ALL) into one Parquet holding ACCTNO and CUSTNO, the only
+    columns DALWPBBD reads from CISDP."""
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
+                       CAST(CUSTNO AS VARCHAR) AS CUSTNO
+                FROM read_parquet('{cisdp_sa_parquet.as_posix()}')
+                UNION ALL
+                SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
+                       CAST(CUSTNO AS VARCHAR) AS CUSTNO
+                FROM read_parquet('{cisdp_fd_parquet.as_posix()}')
+            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
+
+
+# ============================================================
 # MAIN
 # ============================================================
 def main() -> int:
@@ -267,11 +293,15 @@ def main() -> int:
             fd_pbb = tmp_dir / "fd_pbb.parquet"
             build_pbb_fd_parquet(parquet["MAIN_FD"], parquet["FD"], fd_pbb)
 
+            # CISDP (SAP.PBB.CRM.CISBEXT) = cisr1sa + cisr1fd combined
+            cisdp_all = tmp_dir / "cisdp.parquet"
+            build_cisdp_parquet(parquet["CISDP_SA"], parquet["CISDP_FD"], cisdp_all)
+
             # %INC PGM(DALWPBBD);
             bnm_savg, bnm_curn, _bnm_dept = DALWPBBD.build_savg_curn_dept(
                 saving_cache=parquet["SAVING"],
                 current_cache=parquet["CURRENT"],
-                cisdp_cache=parquet["CISDP"],
+                cisdp_cache=cisdp_all,
             )
 
             # %INC PGM(EIBMRLFI);  (drives KALMLIQI)
