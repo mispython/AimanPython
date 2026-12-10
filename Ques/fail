@@ -1,30 +1,105 @@
-LN_ENRH_DIR     = Path("/sas/ln/dwh/enrichment")
-LN_STG_DIR      = Path("/sas/ln/dwh/staging")
-LN_NOTE_SAS     = LN_ENRH_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"
-LN_COMTFILE_SAS = LN_STG_DIR  / "stg_ln_comtfile.sas7bdat"
+import os
+import gc
+import math
+import shutil
+import sys
+import tempfile
 
 
 
 
-LN_NOTE_PQ     = ensure_cached(LN_NOTE_SAS,     "LN_NOTE", entity_filter=True)
-LN_COMTFILE_PQ = ensure_cached(LN_COMTFILE_SAS, "LN_COMTFILE")
+REPTMON  = REPTDATE.strftime("%m")
+REPTDAY  = REPTDATE.strftime("%d")
+REPTYY   = REPTDATE.strftime("%y")
 
 
 
 
-lncomm = con.execute(f"""
-    WITH note AS (
-        SELECT DISTINCT ACCTNO, COMMNO
-        FROM read_parquet('{LN_NOTE_PQ}')
+def build_lnnote_datasets(loan_parquet: Path, lnnote_parquet: Path,
+                          lncomm_parquet: Path, entity_op: str,
+                          comm_ranges: tuple):
+
+
+
+
+    comm_ranges: ((lo, hi), ...) ACCTNO ranges accepted for LNCOMM rows that have
+                 no matching LNNOTE key for this bank (LNCOMM has no ENTITY_CD).
+
+
+
+
+    # LNCOMM has no ENTITY_CD. Keep a commitment when its (ACCTNO, COMMNO) exists in
+    # this bank's LNNOTE (A and B), or when it has no match there (A and not B) and
+    # ACCTNO falls inside this bank's account range.
+    range_cond = " OR ".join(
+        f"(c.ACCTNO BETWEEN {lo} AND {hi})" for lo, hi in comm_ranges
     )
-    SELECT c.ACCTNO, c.COMMNO, c.CUSEDAMT
-    FROM read_parquet('{LN_COMTFILE_PQ}') c
-    LEFT JOIN note n
-           ON c.ACCTNO = n.ACCTNO AND c.COMMNO IS NOT DISTINCT FROM n.COMMNO
-    WHERE n.ACCTNO IS NOT NULL
-       OR (c.ACCTNO BETWEEN 2900000000 AND 2999999999)
-       OR (c.ACCTNO BETWEEN 8900000000 AND 8999999999)
-""").pl()
+    con2 = duckdb.connect()
+    lncomm = con2.execute(f"""
+        WITH bank_keys AS (
+            SELECT DISTINCT ACCTNO, COMMNO
+            FROM read_parquet('{lnnote_parquet.as_posix()}')
+            WHERE {entity_cond}
+        )
+        SELECT c.*
+        FROM read_parquet('{lncomm_parquet.as_posix()}') c
+        LEFT JOIN bank_keys b
+               ON c.ACCTNO = b.ACCTNO AND c.COMMNO = b.COMMNO
+        WHERE b.ACCTNO IS NOT NULL
+           OR ({range_cond})
+    """).pl()
+    con2.close()
+
+
+
+
+    bank_code: str
+    entity_op: str          # '<>' for PBB (ENTITY_CD != 'PIBB'), '=' for PIBB (ENTITY_CD = 'PIBB')
+    comm_ranges: tuple      # ACCTNO ranges accepted for LNCOMM rows with no LNNOTE match
+    bank_title: str
+
+
+
+
+        comm_ranges = ((2000000000, 2899999999), (8000000000, 8899999999)),
+
+
+
+
+        comm_ranges = ((2900000000, 2999999999), (8900000000, 8999999999)),
+
+
+
+
+        lnnote1, lnnote2 = build_lnnote_datasets(
+            loan_parquet, lnnote_parquet, lncomm_parquet,
+            cfg.entity_op, cfg.comm_ranges
+        )
+
+
+
+
+    if upload_list:
+        print("\nUploading flat TEXT files to eCCRIS via SFTP...")
+        sftp_upload_text_files(upload_list)
+
+    _failed = [_cfg.bank_code for _cfg in BANKS if not results.get(_cfg.bank_code)]
+    if _failed:
+        print(f"\n[ERROR] EIBMLNLT FAILED for: {', '.join(_failed)}")
+        sys.exit(1)
+    print("\nEIBMLNLT completed successfully.")
+
+
+
+
+STG_DIR     = Path("/sas/ln/dwh/staging")
+LNCOMM_FILE = STG_DIR / "stg_ln_comtfile.sas7bdat"   # SAS: STG.STG_LN_COMTFILE
+
+
+
+
+        SELECT c.ACCTNO, c.COMMNO, c.CCOLLTRL
+        FROM read_parquet('{lncomm_parquet.as_posix()}') c
 
 
 
