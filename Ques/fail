@@ -1,60 +1,33 @@
-INPUT_STG_DIR          = Path("/sas/ln/dwh/staging")
-INPUT_LN_NOTE_FILE     = INPUT_LOAN_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"   # ENTITY_CD = 'PIBB'
-INPUT_LN_COMTFILE_FILE = INPUT_STG_DIR  / "stg_ln_comtfile.sas7bdat"            # fixed name, no entity column
+import calendar
+from datetime import date, datetime, timedelta
 
 
 
 
-LNNOTE_SELECT = "CAST(ACCTNO AS BIGINT) AS ACCTNO, CAST(COMMNO AS DOUBLE) AS COMMNO"
-LNCOMM_SELECT = (
-    "CAST(ACCTNO AS BIGINT) AS ACCTNO, CAST(COMMNO AS DOUBLE) AS COMMNO, "
-    "CAST(CUSEDAMT AS DOUBLE) AS CUSEDAMT"
-)
-LNNOTE_SELECT = _qualify(LNNOTE_SELECT)
-LNCOMM_SELECT = _qualify(LNCOMM_SELECT)
+def get_report_date() -> date:
+    """REPTDATE equivalent, derived from the batch control file date.
 
+    The batch date lags the actual report date, so it is mapped by date range
+    (not by an exact day) to the report date that the weekly datasets are keyed to:
+      - day 1 to 7                  -> NOWK 4: last day of the previous month
+      - day 8 to 14                 -> NOWK 1: 8th of the same month
+      - day 15 to 21                -> NOWK 2: 15th of the same month
+      - day 22 to before month end  -> NOWK 3: 22nd of the same month
+      - last day of the month       -> NOWK 4: the batch date itself
+    The returned date drives NOWK, the dated input files, the report title date
+    and the output filename.
+    """
+    batch_dt = datetime.strptime(get_batch_date_dwh(BATCH_SOURCE), "%Y-%m-%d %H:%M:%S")
+    batch_date = batch_dt.date()
+    last_day = calendar.monthrange(batch_date.year, batch_date.month)[1]
 
-
-
-# DATA LNNOTE; SET LN_ENRH.ENRH_LN_NOTE_D&REPTDAY; IF ENTITY_CD EQ 'PIBB'; KEEP ACCTNO COMMNO;
-# PROC SORT NODUPKEY BY ACCTNO COMMNO  -> a set of keys gives the same de-duplication
-lnnote_rows = _read_sas_rows(INPUT_LN_NOTE_FILE, LNNOTE_SELECT, "LN_NOTE",
-                             where_sql=PIBB_ENTITY_WHERE)
-_note_keys = {(r["ACCTNO"], r["COMMNO"]) for r in lnnote_rows}
-del lnnote_rows
-
-# DATA LNCOMM; SET STG.STG_LN_COMTFILE; KEEP ACCTNO COMMNO CUSEDAMT;
-lncomm_all = _read_sas_rows(INPUT_LN_COMTFILE_FILE, LNCOMM_SELECT, "LN_COMTFILE")
-
-# MERGE LNCOMM(IN=A) LNNOTE(IN=B): A AND B -> keep;
-# A AND NOT B -> keep only for the two ACCTNO ranges
-def _keep_comm(r):
-    if (r["ACCTNO"], r["COMMNO"]) in _note_keys:
-        return True
-    a = r["ACCTNO"]
-    return a is not None and (2900000000 <= a <= 2999999999 or 8900000000 <= a <= 8999999999)
-
-lncomm_rows = [r for r in lncomm_all if _keep_comm(r)]
-del lncomm_all, _note_keys
-
-
-
-
-10. enrh_ln_note_d{REPTDAY}.sas7bdat   (LN_ENRH.ENRH_LN_NOTE_D&REPTDAY)
-    Filtered to ENTITY_CD = 'PIBB'. Only ACCTNO and COMMNO are used, to decide
-    which commitments belong to PIBB.
-    stg_ln_comtfile.sas7bdat           (STG.STG_LN_COMTFILE)
-    Fixed filename, no ENTITY_CD. Supplies ACCTNO, COMMNO, CUSEDAMT. A row is
-    kept if its (ACCTNO, COMMNO) is in the PIBB note keys; otherwise it is kept
-    only if ACCTNO is in 2900000000-2999999999 or 8900000000-8999999999.
-    (Replaces the former LOAN.LNCOMM / enrh_ln_comm_d{REPTDAY} input.)
-
-
-
-
-# ENTITY_CD (INPUT_BNM_DIR files and the INPUT_LOAN_DIR LN_NOTE file). Written against
-
-
-
-
-# STEP 3: CONVERT .SAS7BDAT INTO TEMPORARY .PARQUET
+    if batch_date.day <= 7:
+        # Day before the 1st = last day of the previous month (also handles January).
+        return batch_date.replace(day=1) - timedelta(days=1)
+    if batch_date.day == last_day:
+        return batch_date
+    if batch_date.day <= 14:
+        return batch_date.replace(day=8)
+    if batch_date.day <= 21:
+        return batch_date.replace(day=15)
+    return batch_date.replace(day=22)
