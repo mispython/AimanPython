@@ -13,45 +13,38 @@ Purpose : Generate Loan Listing Reports for PBB (Public Bank Berhad) and PIBB
 import os
 import gc
 import math
-from pathlib import Path
+import shutil
+import tempfile
+from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from REPTDATE import get_reptdate_values
-from input_date import get_latest_file
-# from output_date import build_output_file
-# NOTE: build_output_file() is NOT used in this program. The original SAS
-# DSNs (SAP.BANK.LOANLIST.TEXT/RPS, SAP.PIBB.LOANLIST.TEXT/RPS) carry no
-# date component in their fileNAMEs, so all output files here use fixed
-# static fileNAMEs instead.
-
 # =============================================================================
 # PATH CONFIGURATION
 # =============================================================================
+# Control files (batch date per source system / SFTP connection info)
+CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+CTL_SFTP_INFO  = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+BATCH_SOURCE   = "LN"   # SOURCE_SYSTEM_CD used for the report date
+
 # Production Path
-MNILN_DIR   = Path("/sas/ln/dwh/enrichment")
-LNCOMM_FILE = MNILN_DIR / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"       # Discriminate by ENTITY_CD
-LNNOTE_FILE = MNILN_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"       # Discriminate by ENTITY_CD
-
-LOAN_DIR    = Path("/dwh/dwh_m/tempsource/ln")
-LOAN_FILE   = LOAN_DIR / f"loan{REPTMON}{NOWK}.sas7bdat"            # Discriminate by ENTITY_CD
-
+MNILN_DIR  = Path("/sas/ln/dwh/enrichment")
+LOAN_DIR   = Path("/dwh/dwh_m/tempsource/ln")
 OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBMLNLT")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-PBB_LNLISD_TXT = OUTPUT_DIR / "LOANLIST_TEXT.txt"   # SAP.BANK.LOANLIST.TEXT (80 char)
-PBB_LNLIST_TXT = OUTPUT_DIR / "LOANLIST_RPS.txt"    # SAP.BANK.LOANLIST.RPS  (136 char)
+# Temporary parquet location (None = system temp; set a path if the default temp area is too small)
+TEMP_DIR = None
 
-PIBB_LNLISX_TXT = OUTPUT_DIR / "ILOANLIST_TEXT.txt"   # SAP.PIBB.LOANLIST.TEXT (80 char)
-PIBB_LNLISR_TXT = OUTPUT_DIR / "ILOANLIST_RPS.txt"    # SAP.PIBB.LOANLIST.RPS  (136 char)
-
-PBB_LNLIST_TXT_FLAT  = OUTPUT_DIR / "LOANLIST"
-PIBB_LNLISR_TXT_FLAT = OUTPUT_DIR / "ILOANLIST"
+# SFTP target for the TEXT flat files (ask.py: FTPELIST step -> 192.168.7.46)
+ECCRIS_HOST_DESC = "eCCRIS Server (svccr001)"
 
 # # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
@@ -92,11 +85,110 @@ PIBB_LNLISR_TXT_FLAT = OUTPUT_DIR / "ILOANLIST"
 # PIBB_LNLISX_TXT = PIBB_OUTPUT_DIR / "loanlist_text.txt"   # SAP.PIBB.LOANLIST.TEXT (80 char)
 # PIBB_LNLISR_TXT = PIBB_OUTPUT_DIR / "loanlist_rps.txt"    # SAP.PIBB.LOANLIST.RPS  (136 char)
 
-# ============================================================================
+# =============================================================================
 # CHUNK SIZE FOR STREAMING LARGE .sas7bdat FILES
-# ============================================================================
+# =============================================================================
 CHUNK_ROWS = 500_000
 ROW_LIMIT  = int(os.environ.get("ROW_LIMIT", 0))   # 0 = no limit (test mode via env)
+
+# =============================================================================
+# CONTROL FILE HELPERS  (batch date / SFTP info)
+# =============================================================================
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from ctl_dwh_batch_dttm."""
+    if not CTL_BATCH_DTTM.exists():
+        raise FileNotFoundError(f"Batch date control file not found: {CTL_BATCH_DTTM}")
+
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), format="sas7bdat", encoding="latin1")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row from ctl_dwh_sftp_info.
+
+    Returns (sftp_id, sftp_pw, host_ip, host_key).
+    """
+    if not CTL_SFTP_INFO.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {CTL_SFTP_INFO}")
+
+    ctl = pd.read_sas(str(CTL_SFTP_INFO), format="sas7bdat", encoding="latin1")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError("SFTP control file is missing columns: " + ", ".join(missing_columns))
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}")
+
+    row = rows.iloc[0]
+
+    # SAS character values can contain fixed-width padding.
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id  = clean(row["SFTP_ID"])
+    sftp_pw  = clean(row["SFTP_PW"])
+    host_ip  = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (
+            ("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)
+        ) if not value
+    ]
+    if empty_values:
+        raise RuntimeError(f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}")
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
+
+# =============================================================================
+# REPORT DATE  (BATCH_SOURCE in ctl_dwh_batch_dttm)
+# =============================================================================
+REPTDATE = get_batch_date(BATCH_SOURCE)
+REPTMON  = REPTDATE.strftime("%m")
+REPTDAY  = REPTDATE.strftime("%d")
+
+# NOWK: exact-day match exactly as the original SAS SELECT(DAY(REPTDATE)):
+#   WHEN (8) WK='1'; WHEN (15) WK='2'; WHEN (22) WK='3'; OTHERWISE WK='4'
+NOWK = {8: "1", 15: "2", 22: "3"}.get(REPTDATE.day, "4")
+
+# NOTE: SDD and WK1 are computed in the original SAS WHEN block but are never
+# referenced anywhere else in the program, so they are not reproduced here.
+# REPTYEAR (SAS macro variable) is likewise never referenced, so it is not derived.
+
+RDATE = REPTDATE.strftime("%d/%m/%y")   # PUT(REPTDATE, DDMMYY8.)
+
+# PROC FORMAT VALUE BANKFMT 33='PBB' 134='PFB'  -> implemented as BANK_FMT / fmt_BANKNO() below.
+
+# =============================================================================
+# INPUT / OUTPUT FILES  (derived from the report date)
+# =============================================================================
+# One file each serves both banks; split by ENTITY_CD at read time.
+LOAN_FILE   = LOAN_DIR / f"loan{REPTMON}{NOWK}.sas7bdat"
+LNNOTE_FILE = MNILN_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"
+LNCOMM_FILE = MNILN_DIR / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"
+
+PBB_LNLISD_TXT  = OUTPUT_DIR / f"LOANLIST_TEXT_{REPTYY}{REPTMON}{REPTDAY}.txt"    # SAP.BANK.LOANLIST.TEXT (80 char)
+PBB_LNLIST_TXT  = OUTPUT_DIR / f"LOANLIST_RPS_{REPTYY}{REPTMON}{REPTDAY}.txt"     # SAP.BANK.LOANLIST.RPS  (136 char)
+PIBB_LNLISX_TXT = OUTPUT_DIR / f"ILOANLIST_TEXT_{REPTYY}{REPTMON}{REPTDAY}.txt"   # SAP.PIBB.LOANLIST.TEXT (80 char)
+PIBB_LNLISR_TXT = OUTPUT_DIR / f"ILOANLIST_RPS_{REPTYY}{REPTMON}{REPTDAY}.txt"    # SAP.PIBB.LOANLIST.RPS  (136 char)
+
+# Flat TEXT files: no date, no extension - these are the TEXT datasets sent by ask.py
+# as LOANLIST / ILOANLIST.
+PBB_LNLISD_TXT_FLAT  = OUTPUT_DIR / "LOANLIST"
+PIBB_LNLISX_TXT_FLAT = OUTPUT_DIR / "ILOANLIST"
+
+print(f"Report date  : {RDATE}")
+print(f"Report month : {REPTMON}  Week: {NOWK}")
 
 # =============================================================================
 # FORMAT HELPERS
@@ -118,18 +210,26 @@ def fmt_BANKNO(BANKNO):
     return BANK_FMT.get(BANKNO, str(BANKNO) if BANKNO is not None else '')
 
 def fmt_comma15_2(val):
-    """Format numeric as COMMA15.2 right-justified in 15 chars"""
+    """COMMA15.2 right-justified in 15 chars; missing prints '.' (SAS default)"""
     if val is None or is_nan_float(val):
-        return ' ' * 15
-    formatted = f"{val:,.2f}"
-    return formatted.rjust(15)
+        return '.'.rjust(15)
+    return f"{val:,.2f}".rjust(15)
 
 def fmt_comma5_2(val):
-    """Format numeric as COMMA5.2 right-justified in 5 chars"""
+    """COMMA5.2 right-justified in 5 chars; missing prints '.' (SAS default)"""
     if val is None or is_nan_float(val):
-        return ' ' * 5
-    formatted = f"{val:,.2f}"
-    return formatted.rjust(5)
+        return '.'.rjust(5)
+    return f"{val:,.2f}".rjust(5)
+
+
+def _code_text(value) -> str:
+    """Default (unformatted) PUT of a code field: text as-is; an integer-valued
+    number prints without a trailing '.0' (1.0 -> '1'); missing prints blank."""
+    if value is None or is_nan_float(value):
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
 
 def fmt_z3(val):
     """Format numeric as Z3. (zero-padded 3 digits)"""
@@ -159,115 +259,87 @@ def finalize_line(line_list, width=136):
     s = ''.join(line_list)
     return s.ljust(width)[:width]
 
-# =============================================================================
-# REPORT DATE DERIVATION  (no reptdate.parquet -- derive from REPTDATE.py)
-# =============================================================================
-
-def _compute_nowk(reptdate_val: date) -> str:
-    """
-    Replicates SAS: SELECT(DAY(REPTDATE));
-        WHEN (8)  DO; WK = '1'; END;
-        WHEN(15)  DO; WK = '2'; END;
-        WHEN(22)  DO; WK = '3'; END;
-        OTHERWISE DO; WK = '4'; END;
-    END;
-    This exact day-selection logic (not REPTDATE.py's own range-based NOWK)
-    is preserved deliberately, since this program's run schedule is keyed to
-    those specific SAS SELECT BRANCHes.
-    """
-    day = reptdate_val.day
-    if day == 8:
-        return '1'
-    if day == 15:
-        return '2'
-    if day == 22:
-        return '3'
-    return '4'
-
-
-def get_report_vars():
-    """
-    Derive NOWK, RDATE, REPTMON, REPTYEAR using REPTDATE.py's report date
-    instead of reading a (non-existent) reptdate.parquet.
-    """
-    reptdate_values = get_reptdate_values()
-    reptdate = reptdate_values.reptdate
-
-    wk       = _compute_nowk(reptdate)
-    rdate    = reptdate.strftime('%d/%m/%y')
-    reptmon  = reptdate.strftime('%m')
-    reptyear = reptdate.strftime('%Y')
-
-    return wk, rdate, reptmon, reptyear
 
 # ============================================================================
-# HELPER: CACHE STAMP  (skip re-conversion if .sas7bdat hasn't changed)
+# SAS -> TEMPORARY PARQUET HELPERS
+# (converted once per run, shared by PBB and PIBB, removed at end of program)
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
-# ============================================================================
-# HELPER: STREAM .sas7bdat -> PARQUET  (memory-efficient chunked conversion)
-# ============================================================================
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    """Convert a .sas7bdat to Parquet in streaming chunks."""
-    print(f"  [{tag}] Converting {sas_path.NAME} -> {cache_path.NAME} ...")
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str) -> None:
+    """Convert a .sas7bdat to Parquet in streaming chunks (schema-locked)."""
+    print(f"  [{tag}] Converting {sas_path.name} -> {parquet_path.name} ...")
     writer = None
     schema = None
     total = 0
     rows_read = 0
 
-    reader = pd.read_sas(
-        sas_path,
-        encoding="latin1",
-        chunksize=CHUNK_ROWS,
-    )
-    for chunk in reader:
-        if ROW_LIMIT and rows_read >= ROW_LIMIT:
-            break
-        if ROW_LIMIT:
-            chunk = chunk.iloc[: ROW_LIMIT - rows_read]
-        rows_read += len(chunk)
+    try:
+        for chunk in pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS):
+            if ROW_LIMIT and rows_read >= ROW_LIMIT:
+                break
+            if ROW_LIMIT:
+                chunk = chunk.iloc[: ROW_LIMIT - rows_read]
+            rows_read += len(chunk)
 
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
 
-        if schema is None:
-            schema = table.schema
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        else:
-            cast_arrays = []
-            for field in schema:
-                col = table.column(field.NAME)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: Cannot cast '{field.NAME}' "
-                              f"from {col.type} to {field.type}: {e} - filling nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=schema)
+            if schema is None:
+                # Never lock a 'null' type inferred from a chunk that happened to be
+                # blank for a text column - it would null out real values in later chunks.
+                fields = [
+                    pa.field(f.name, pa.string()) if pa.types.is_null(f.type) else f
+                    for f in table.schema
+                ]
+                schema = pa.schema(fields)
+                table = table.cast(schema, safe=False)
+                writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
+            else:
+                cast_arrays = []
+                for field in schema:
+                    col = table.column(field.name)
+                    if col.type != field.type:
+                        try:
+                            col = col.cast(field.type, safe=False)
+                        except Exception as e:
+                            print(f"  [{tag}] WARNING: cannot cast '{field.name}' "
+                                  f"{col.type}->{field.type}: {e} - nulling")
+                            col = pa.nulls(len(col), type=field.type)
+                    cast_arrays.append(col)
+                table = pa.Table.from_arrays(cast_arrays, schema=schema)
 
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
+            writer.write_table(table)
+            total += len(chunk)
+            del chunk, table
+            gc.collect()
+    finally:
+        if writer:
+            writer.close()
 
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done - {total:,} rows cached.")
+    if writer is None:
+        raise RuntimeError(f"[{tag}] {sas_path} contains no rows - nothing to convert")
+    print(f"  [{tag}] Done - {total:,} rows converted.")
 
 
-def ensure_parquet_cache(sas_path: Path, cache_path: Path, tag: str) -> None:
-    """Convert sas_path -> cache_path only when the cache is stale/missing."""
-    if not _cache_is_fresh(sas_path, cache_path):
-        sas_to_parquet(sas_path, cache_path, tag)
-    else:
-        print(f"  [{tag}] Cache fresh - skipping conversion.")
+def _prepare_inputs(tmp_dir: Path) -> tuple:
+    """Convert LOAN, LNNOTE and LNCOMM to temporary Parquet (once each).
+
+    Returns (loan_parquet, lnnote_parquet, lncomm_parquet).
+    """
+    for label, path in (("LOAN", LOAN_FILE), ("LNNOTE", LNNOTE_FILE), ("LNCOMM", LNCOMM_FILE)):
+        if not path.exists():
+            raise FileNotFoundError(
+                f"Expected {label} file not found: {path}\n"
+                f"Derived from batch date {REPTDATE} with NOWK={NOWK}."
+            )
+
+    loan_parquet   = tmp_dir / f"{LOAN_FILE.stem}.parquet"
+    lnnote_parquet = tmp_dir / f"{LNNOTE_FILE.stem}.parquet"
+    lncomm_parquet = tmp_dir / f"{LNCOMM_FILE.stem}.parquet"
+
+    sas_to_parquet(LOAN_FILE, loan_parquet, "LOAN")
+    sas_to_parquet(LNNOTE_FILE, lnnote_parquet, "LNNOTE")
+    sas_to_parquet(LNCOMM_FILE, lncomm_parquet, "LNCOMM")
+    return loan_parquet, lnnote_parquet, lncomm_parquet
+
 
 # =============================================================================
 # DATA PREPARATION (shared logic for both PBB and PIBB)
@@ -301,10 +373,10 @@ def cache_inputs_to_parquet(loan_dir: Path, loan_prefix: str, lnnote_file: Path,
     return wk, rdate, reptmon, reptyear, loan_cache, lnnote_cache, lncomm_cache
 
 
-def build_lnnote_datasets(loan_cache: Path, lnnote_cache: Path,
-                           lncomm_cache: Path, tag: str):
+def build_lnnote_datasets(loan_parquet: Path, lnnote_parquet: Path,
+                          lncomm_parquet: Path, entity_op: str):
     """
-    STAGE 2 — Read the already-cached Parquet files and replicate:
+    Read the temporary Parquet files (already filtered to one bank by ENTITY_CD) and replicate:
       4. PROC SORT LNNOTE (KEEP=ACCTNO NOTENO BANKNO STATE) BY ACCTNO NOTENO
       5. PROC SORT LOAN BY ACCTNO NOTENO
       6. MERGE LOAN + LNNOTE by ACCTNO NOTENO, keep IF ACCTYPE='LN' -> LNOTE
@@ -314,22 +386,39 @@ def build_lnnote_datasets(loan_cache: Path, lnnote_cache: Path,
      10. NOTE2 = NOTE1 filtered by CUSTCD and SECTORCD rules
      11. PROC SORT NOTE1 -> LNNOTE1 BY BRANCH FISSPURP CUSTCD ACCTNO
      12. PROC SORT NOTE2 -> LNNOTE2 BY BRANCH SECTORCD CUSTCD ACCTNO
+
+    entity_op: '<>' for PBB (ENTITY_CD != 'PIBB'), '=' for PIBB (ENTITY_CD = 'PIBB').
     Returns: lnnote1 (polars df), lnnote2 (polars df)
     """
+    # null ENTITY_CD is treated as blank, so it stays with PBB
+    entity_cond = f"TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) {entity_op} 'PIBB'"
+
     con = duckdb.connect()
 
     # LNNOTE: KEEP=ACCTNO NOTENO BANKNO STATE, sorted BY ACCTNO NOTENO
+    # lnnote_df = con.execute(f"""
+    #     SELECT ACCTNO, NOTENO, BANKNO, STATE
+    #     FROM read_parquet('{lnnote_parquet.as_posix()}')
+    #     WHERE {entity_cond}
+    #     ORDER BY ACCTNO, NOTENO
+    # """).pl()
     lnnote_df = con.execute(f"""
-        SELECT ACCTNO, NOTENO, BANKNO, STATE, NAME, NTBRCH
-        FROM read_parquet('{lnnote_cache}')
-        ORDER BY ACCTNO, NOTENO
+        SELECT ACCTNO, NOTENO, BANKNO, STATE
+        FROM read_parquet('{lnnote_parquet.as_posix()}')
+        WHERE {entity_cond}
     """).pl()
 
     # LOAN sorted BY ACCTNO NOTENO
+    # loan_df = con.execute(f"""
+    #     SELECT *
+    #     FROM read_parquet('{loan_parquet.as_posix()}')
+    #     WHERE {entity_cond}
+    #     ORDER BY ACCTNO, NOTENO
+    # """).pl()
     loan_df = con.execute(f"""
         SELECT *
-        FROM read_parquet('{loan_cache}')
-        ORDER BY ACCTNO, NOTENO
+        FROM read_parquet('{loan_parquet.as_posix()}')
+        WHERE {entity_cond}
     """).pl()
 
     con.close()
@@ -346,25 +435,33 @@ def build_lnnote_datasets(loan_cache: Path, lnnote_cache: Path,
             pl.when(pl.col('STATE_note').is_not_null()).then(pl.col('STATE_note')).otherwise(pl.col('STATE')).alias('STATE')
         ]).drop('STATE_note')
 
-    # Handle NAME: if it came from LNNOTE (with suffix _note), rename/coalesce
-    if 'NAME_note' in merged.columns:
-        if 'NAME' in merged.columns:
-            # If LOAN also has NAME, use LNNOTE's if not null, else LOAN's
-            merged = merged.with_columns([
-                pl.when(pl.col('NAME_note').is_not_null())
-                .then(pl.col('NAME_note'))
-                .otherwise(pl.col('NAME'))
-                .alias('NAME')
-            ]).drop('NAME_note')
-        else:
-            # LOAN lacks NAME, so simply rename
-            merged = merged.rename({'NAME_note': 'NAME'})
+    # # Handle NAME: if it came from LNNOTE (with suffix _note), rename/coalesce
+    # if 'NAME_note' in merged.columns:
+    #     if 'NAME' in merged.columns:
+    #         # If LOAN also has NAME, use LNNOTE's if not null, else LOAN's
+    #         merged = merged.with_columns([
+    #             pl.when(pl.col('NAME_note').is_not_null())
+    #             .then(pl.col('NAME_note'))
+    #             .otherwise(pl.col('NAME'))
+    #             .alias('NAME')
+    #         ]).drop('NAME_note')
+    #     else:
+    #         # LOAN lacks NAME, so simply rename
+    #         merged = merged.rename({'NAME_note': 'NAME'})
 
     # Rename SECTOR -> SECTORCD and CUSTCODE -> CUSTCD if they exist
     if 'SECTOR' in merged.columns and 'SECTORCD' not in merged.columns:
         merged = merged.rename({'SECTOR': 'SECTORCD'})
     if 'CUSTCODE' in merged.columns and 'CUSTCD' not in merged.columns:
         merged = merged.rename({'CUSTCODE': 'CUSTCD'})
+
+    # IF ACCTYPE = 'LN';
+    # If the ACCTYPE column is absent from the loan parquet, LN accounts are identified
+    # by the ACCTNO range (2000000000-2999999999; OD/CA accounts are 3000000000-3999999999).
+    if 'ACCTYPE' in merged.columns:
+        merged = merged.filter(pl.col('ACCTYPE').cast(pl.Utf8).str.strip_chars() == 'LN')
+    else:
+        merged = merged.filter(pl.col('ACCTNO').is_between(2000000000, 2999999999))
 
     # lnote = merged.filter(pl.col('ACCTYPE') == 'LN').select([
     # lnote = merged.select([
@@ -377,14 +474,16 @@ def build_lnnote_datasets(loan_cache: Path, lnnote_cache: Path,
         'BANKNO', 'BRANCH', 'ACCTNO', 'NOTENO', 'NAME', 'BALANCE',
         'SECTORCD', 'CUSTCD', 'INTRATE', 'COMMNO', 'LIABCODE',
         'APPRLIMT', 'FISSPURP', 'STATE'
-    ]).sort(['ACCTNO', 'COMMNO'])
+    ])
+    # .sort(['ACCTNO', 'COMMNO'])
 
     del merged, loan_df, lnnote_df
     gc.collect()
 
     con2 = duckdb.connect()
     lncomm = con2.execute(f"""
-        SELECT * FROM read_parquet('{lncomm_cache}')
+        SELECT * FROM read_parquet('{lncomm_parquet.as_posix()}')
+        WHERE {entity_cond}
         ORDER BY ACCTNO, COMMNO
     """).pl()
     con2.close()
@@ -412,16 +511,19 @@ def build_lnnote_datasets(loan_cache: Path, lnnote_cache: Path,
     del lnote, lncomm
     gc.collect()
 
+    # IF CUSTCD NOT IN ('77','78','95','96') AND (SUBSTR(SECTORCD,1,1)='5' OR SECTORCD='8310')
+    # CUSTCD is numeric (Float64), so it is compared as a number; a missing CUSTCD is
+    # never IN the list, so it is kept (as in SAS).
     note2 = note1.filter(
-        (~pl.col('CUSTCD').cast(pl.Utf8).is_in(['77', '78', '95', '96'])) &
+        (~pl.col('CUSTCD').cast(pl.Float64, strict=False).fill_null(-1.0).is_in([77.0, 78.0, 95.0, 96.0])) &
         (
             pl.col('SECTORCD').cast(pl.Utf8).str.starts_with('5') |
             (pl.col('SECTORCD').cast(pl.Utf8) == '8310')
         )
     )
 
-    lnnote1 = note1.sort(['BRANCH', 'FISSPURP', 'CUSTCD', 'ACCTNO'])
-    lnnote2 = note2.sort(['BRANCH', 'SECTORCD', 'CUSTCD', 'ACCTNO'])
+    lnnote1 = note1.sort(['BRANCH', 'FISSPURP', 'CUSTCD', 'ACCTNO', 'COMMNO', 'NOTENO'])
+    lnnote2 = note2.sort(['BRANCH', 'SECTORCD', 'CUSTCD', 'ACCTNO', 'COMMNO', 'NOTENO'])
 
     del note1, note2
     gc.collect()
@@ -432,43 +534,81 @@ def build_lnnote_datasets(loan_cache: Path, lnnote_cache: Path,
 # WRITE LNLISD / LNLISX  (text data file, 80-char fixed)
 # =============================================================================
 
-def write_lnlisd(lnnote1: pl.DataFrame, output_path: Path):
+# def write_lnlisd(lnnote1: pl.DataFrame, output_path: Path):
+#     """
+#     Write the text data file equivalent to FILE LNLISD/LNLISX.
+#     Only rows where BALANCE>0 OR APPRLIMT>0.
+#     PUT @001 BRANCH 3. @004 ACCTNO 10. @014 NOTENO 5.
+#         @020 APPRLIMT COMMA15.2 @040 BALANCE COMMA15.2
+#     Fixed record length 80.
+#     """
+#     filtered = lnnote1.filter(
+#         (pl.col('BALANCE') > 0) | (pl.col('APPRLIMT') > 0)
+#     )
+
+#     lines = []
+#     for row in filtered.iter_rows(named=True):
+#         line = [' '] * 80
+
+#         BRANCH = str(int(row['BRANCH'])).rjust(3)[:3] if row['BRANCH'] is not None else '   '
+#         ACCTNO = str(int(row['ACCTNO'])).rjust(10)[:10] if row['ACCTNO'] is not None else ' ' * 10
+#         NOTENO = str(int(row['NOTENO'])).rjust(5)[:5] if row['NOTENO'] is not None else '     '
+
+#         bal  = row['BALANCE'] if row['BALANCE'] is not None else 0.0
+#         appr = row['APPRLIMT'] if row['APPRLIMT'] is not None else 0.0
+
+#         APPRLIMT_str = fmt_comma15_2(appr)
+#         BALANCE_str  = fmt_comma15_2(bal)
+
+#         place_at(line, 1, BRANCH)
+#         place_at(line, 4, ACCTNO)
+#         place_at(line, 14, NOTENO)
+#         place_at(line, 20, APPRLIMT_str)
+#         place_at(line, 40, BALANCE_str)
+
+#         lines.append(finalize_line(line, 80))
+
+#     with open(output_path, 'w', encoding='ascii', errors='replace') as f:
+#         for ln in lines:
+#             f.write(ln + '\n')
+
+def _fmt_int(value, width: int) -> str:
+    """Numeric PUT with a w. format (e.g. 3., 10., 12.): right-justified.
+    A missing value prints as '.' right-justified (SAS default)."""
+    if value is None or is_nan_float(value):
+        return '.'.rjust(width)
+    return str(int(value)).rjust(width)[:width]
+
+
+def write_lnlisd(lnnote1: pl.DataFrame, output_path: Path, is_pbb: bool):
     """
-    Write the text data file equivalent to FILE LNLISD/LNLISX.
-    Only rows where BALANCE>0 OR APPRLIMT>0.
+    Write the text data file equivalent to FILE LNLISD (PBB) / LNLISX (PIBB).
     PUT @001 BRANCH 3. @004 ACCTNO 10. @014 NOTENO 5.
         @020 APPRLIMT COMMA15.2 @040 BALANCE COMMA15.2
     Fixed record length 80.
+
+    PBB : IF BALANCE > 0 OR APPRLIMT > 0; missing BALANCE/APPRLIMT set to 0.
+    PIBB: every row is written; no filter and no missing-to-0 step in the original
+          (missing values print as '.').
     """
-    filtered = lnnote1.filter(
-        (pl.col('BALANCE') > 0) | (pl.col('APPRLIMT') > 0)
-    )
-
-    lines = []
-    for row in filtered.iter_rows(named=True):
-        line = [' '] * 80
-
-        BRANCH = str(int(row['BRANCH'])).rjust(3)[:3] if row['BRANCH'] is not None else '   '
-        ACCTNO = str(int(row['ACCTNO'])).rjust(10)[:10] if row['ACCTNO'] is not None else ' ' * 10
-        NOTENO = str(int(row['NOTENO'])).rjust(5)[:5] if row['NOTENO'] is not None else '     '
-
-        bal  = row['BALANCE'] if row['BALANCE'] is not None else 0.0
-        appr = row['APPRLIMT'] if row['APPRLIMT'] is not None else 0.0
-
-        APPRLIMT_str = fmt_comma15_2(appr)
-        BALANCE_str  = fmt_comma15_2(bal)
-
-        place_at(line, 1, BRANCH)
-        place_at(line, 4, ACCTNO)
-        place_at(line, 14, NOTENO)
-        place_at(line, 20, APPRLIMT_str)
-        place_at(line, 40, BALANCE_str)
-
-        lines.append(finalize_line(line, 80))
+    data = lnnote1
+    if is_pbb:
+        data = lnnote1.filter(
+            (pl.col('BALANCE') > 0) | (pl.col('APPRLIMT') > 0)
+        ).with_columns(
+            pl.col('BALANCE').fill_null(0),
+            pl.col('APPRLIMT').fill_null(0),
+        )
 
     with open(output_path, 'w', encoding='ascii', errors='replace') as f:
-        for ln in lines:
-            f.write(ln + '\n')
+        for row in data.iter_rows(named=True):
+            line = make_line(80)
+            place_at(line, 1,  _fmt_int(row['BRANCH'], 3))
+            place_at(line, 4,  _fmt_int(row['ACCTNO'], 10))
+            place_at(line, 14, _fmt_int(row['NOTENO'], 5))
+            place_at(line, 20, fmt_comma15_2(row['APPRLIMT']))
+            place_at(line, 40, fmt_comma15_2(row['BALANCE']))
+            f.write(finalize_line(line, 80) + '\n')
 
 # =============================================================================
 # RPS REPORT GENERATION HELPERS
@@ -649,33 +789,23 @@ def write_data_row(f, row, line_width=136):
     line = make_line(line_width)
     place_at(line, 1, REPORT_LINE_PREFIX)
 
-    ACCTNO = str(int(row['ACCTNO'])).rjust(12) if row['ACCTNO'] is not None else ' ' * 12
-    NOTENO = str(int(row['NOTENO'])).rjust(8) if row['NOTENO'] is not None else ' ' * 8
-    NAME   = str(row['NAME'])[:26] if row['NAME'] is not None else ''
-
-    bal  = row['BALANCE']  if row['BALANCE']  is not None else 0.0
-    appr = row['APPRLIMT'] if row['APPRLIMT'] is not None else 0.0
-
+    NAME     = str(row['NAME'])[:26] if row['NAME'] is not None else ''
     FISSPURP = str(row['FISSPURP'])[:4].rjust(4) if row['FISSPURP'] is not None else '    '
     SECTORCD = str(row['SECTORCD'])[:4].rjust(4) if row['SECTORCD'] is not None else '    '
-    # CUSTCD   = str(row['CUSTCD']).rjust(4)[:4]   if row['CUSTCD']   is not None else '    '
-    CUSTCD = f"{int(row['CUSTCD']):>4}" if (row['CUSTCD'] is not None and not is_nan_float(row['CUSTCD'])) else '    '
     STATE    = str(row['STATE'])[:3].rjust(3)    if row['STATE']    is not None else '   '
-    LIABCODE = str(row['LIABCODE']) if row['LIABCODE'] is not None else ''
-    CCOLLTRL = str(row['CCOLLTRL']) if row['CCOLLTRL'] is not None else ''
 
-    place_at(line, 5, ACCTNO)
-    place_at(line, 19, NOTENO)
+    place_at(line, 5, _fmt_int(row['ACCTNO'], 12))
+    place_at(line, 19, _fmt_int(row['NOTENO'], 8))
     place_at(line, 29, NAME)
-    place_at(line, 55, fmt_comma15_2(appr))
-    place_at(line, 72, fmt_comma15_2(bal))
+    place_at(line, 55, fmt_comma15_2(row['APPRLIMT']))
+    place_at(line, 72, fmt_comma15_2(row['BALANCE']))
     place_at(line, 90, FISSPURP)
     place_at(line, 101, SECTORCD)
-    place_at(line, 108, CUSTCD)
+    place_at(line, 108, _fmt_int(row['CUSTCD'], 4))
     place_at(line, 114, STATE)
     place_at(line, 120, fmt_comma5_2(row['INTRATE']))
-    place_at(line, 126, LIABCODE)
-    place_at(line, 131, CCOLLTRL)
+    place_at(line, 126, _code_text(row['LIABCODE']))
+    place_at(line, 131, _code_text(row['CCOLLTRL']))
 
     f.write(finalize_line(line, line_width) + '\n')
 
@@ -815,16 +945,28 @@ def _handle_group_close(f, pagecnt, linecnt, group_value, bnmamt,
     return pagecnt, linecnt
 
 
+# def _handle_BRANCH_close(f, pagecnt, linecnt, brchamt,
+#                          BRANCH, BANKNO, rdate, pbb_title, line_width,
+#                          newpage_writer):
+#     """Emit the BRANCH grand total (4 lines), then check for page overflow."""
+#     write_grand_total(f, brchamt, line_width)
+#     linecnt += 4
+#     pagecnt, linecnt = _handle_page_overflow(
+#         f, pagecnt, linecnt, BRANCH, BANKNO, rdate,
+#         pbb_title, line_width, newpage_writer
+#     )
+#     return pagecnt, linecnt
+
 def _handle_BRANCH_close(f, pagecnt, linecnt, brchamt,
                          BRANCH, BANKNO, rdate, pbb_title, line_width,
                          newpage_writer):
-    """Emit the BRANCH grand total (4 lines), then check for page overflow."""
+    """Emit the BRANCH grand total (4 lines).
+
+    The original SAS has no page-overflow check after the grand total
+    (RETURN follows immediately), so none is made here either.
+    """
     write_grand_total(f, brchamt, line_width)
     linecnt += 4
-    pagecnt, linecnt = _handle_page_overflow(
-        f, pagecnt, linecnt, BRANCH, BANKNO, rdate,
-        pbb_title, line_width, newpage_writer
-    )
     return pagecnt, linecnt
 
 # =============================================================================
@@ -939,85 +1081,164 @@ def write_lnlist_sector(lnnote2: pl.DataFrame, rdate: str, output_path: Path,
     )
 
 # =============================================================================
-# MAIN: PBB SECTION
+# BANK CONFIGURATION
+# =============================================================================
+@dataclass(frozen=True)
+class BankConfig:
+    bank_code: str
+    entity_op: str          # '<>' for PBB (ENTITY_CD != 'PIBB'), '=' for PIBB (ENTITY_CD = 'PIBB')
+    bank_title: str
+    lnlisd_txt: Path        # LNLISD / LNLISX  (80 char text data file)
+    lnlist_txt: Path        # LNLIST / LNLISR  (136 char RPS report)
+    lnlisd_flat: Path       # flat TEXT file, no date / no extension
+    remote_name: str        # remote filename on the eCCRIS server
+
+
+BANKS = [
+    BankConfig(
+        bank_code   = "PBB",
+        entity_op   = "<>",
+        bank_title  = 'P U B L I C   B A N K   B E R H A D',
+        lnlisd_txt  = PBB_LNLISD_TXT,
+        lnlist_txt  = PBB_LNLIST_TXT,
+        lnlisd_flat = PBB_LNLISD_TXT_FLAT,
+        remote_name = "LOANLIST",
+    ),
+    BankConfig(
+        bank_code   = "PIBB",
+        entity_op   = "=",
+        bank_title  = 'P U B L I C   I S L A M I C   B A N K   B E R H A D',
+        lnlisd_txt  = PIBB_LNLISX_TXT,
+        lnlist_txt  = PIBB_LNLISR_TXT,
+        lnlisd_flat = PIBB_LNLISX_TXT_FLAT,
+        remote_name = "ILOANLIST",
+    ),
+]
+
+# =============================================================================
+# MAIN: ONE BANK
 # =============================================================================
 
-def run_pbb(rdate: str, loan_cache: Path, lnnote_cache: Path, lncomm_cache: Path):
+def run_bank(cfg: BankConfig, loan_parquet: Path, lnnote_parquet: Path,
+             lncomm_parquet: Path) -> bool:
     """
-    Process PBB (Public Bank Berhad) section.
-    Assumes inputs are already cached to Parquet (see cache_inputs_to_parquet()).
+    Process one bank (PBB / PIBB). Inputs are the temporary Parquet files.
+    Returns True on success, False otherwise.
     """
-    print("\nProcessing PBB section...")
+    print(f"\nProcessing {cfg.bank_code} section...")
 
-    lnnote1, lnnote2 = build_lnnote_datasets(loan_cache, lnnote_cache, lncomm_cache, "PBB")
+    try:
+        lnnote1, lnnote2 = build_lnnote_datasets(
+            loan_parquet, lnnote_parquet, lncomm_parquet, cfg.entity_op
+        )
+        print(f"  LNNOTE1 records: {len(lnnote1):,}")
+        print(f"  LNNOTE2 records: {len(lnnote2):,}")
 
-    write_lnlisd(lnnote1, PBB_LNLISD_TXT)
-    print(f"  Written: {PBB_LNLISD_TXT}")
+        # write_lnlisd(lnnote1, cfg.lnlisd_txt)
+        write_lnlisd(lnnote1, cfg.lnlisd_txt, cfg.bank_code == "PBB")
+        print(f"  Written: {cfg.lnlisd_txt}")
 
-    pbb_title = 'P U B L I C   B A N K   B E R H A D'
-    write_lnlist_fiss(lnnote1, rdate, PBB_LNLIST_TXT, pbb_title, mode='w')
-    print(f"  Written FISS section: {PBB_LNLIST_TXT}")
+        # Flat TEXT file (no date, no extension) = SAP.xxxx.LOANLIST.TEXT sent as LOANLIST / ILOANLIST
+        shutil.copyfile(cfg.lnlisd_txt, cfg.lnlisd_flat)
+        print(f"  Written flat file: {cfg.lnlisd_flat}")
 
-    write_lnlist_sector(lnnote2, rdate, PBB_LNLIST_TXT, pbb_title, mode='a')
-    print(f"  Appended Sector section: {PBB_LNLIST_TXT}")
+        write_lnlist_fiss(lnnote1, RDATE, cfg.lnlist_txt, cfg.bank_title, mode='w')
+        print(f"  Written FISS section: {cfg.lnlist_txt}")
 
-    del lnnote1, lnnote2
-    gc.collect()
-    print("PBB section complete.")
+        write_lnlist_sector(lnnote2, RDATE, cfg.lnlist_txt, cfg.bank_title, mode='a')
+        print(f"  Appended Sector section: {cfg.lnlist_txt}")
+
+        del lnnote1, lnnote2
+        gc.collect()
+        print(f"{cfg.bank_code} section complete.")
+        return True
+
+    except Exception as e:
+        print(f"\n[ERROR] {cfg.bank_code} failed: {type(e).__name__}: {e}")
+        return False
+
 
 # =============================================================================
-# MAIN: PIBB SECTION
+# SFTP UPLOAD OF TEXT FLAT FILES  (ask.py: FTPELIST -> 192.168.7.46)
 # =============================================================================
-
-def run_pibb(rdate: str, loan_cache: Path, lnnote_cache: Path, lncomm_cache: Path):
+def sftp_upload_text_files(local_files: list) -> None:
     """
-    Process PIBB (Public Islamic Bank Berhad) section.
-    Assumes inputs are already cached to Parquet (see cache_inputs_to_parquet()).
+    Upload the flat TEXT files to the eCCRIS server (ctl_dwh_sftp_info row
+    ECCRIS_HOST_DESC).
+
+    Equivalent of ask.py:
+        PUT 'SAP.BANK.LOANLIST.TEXT'  LOANLIST
+        PUT 'SAP.PIBB.LOANLIST.TEXT'  ILOANLIST
+    No remote CD in the original, so files land in the login directory.
+
+    Parameters:
+        local_files: list of (local_path: Path, remote_filename: str)
     """
-    print("\nProcessing PIBB section...")
+    sftp_id, sftp_pw, host_ip, host_key = get_sftp_info(ECCRIS_HOST_DESC)
 
-    lnnote1, lnnote2 = build_lnnote_datasets(loan_cache, lnnote_cache, lncomm_cache, "PIBB")
+    ssh = paramiko.SSHClient()
+    # NOTE: HOST_KEY from ctl_dwh_sftp_info is blank for this host, so strict
+    # host-key pinning is not possible; AutoAddPolicy is used.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
-    write_lnlisd(lnnote1, PIBB_LNLISX_TXT)
-    print(f"  Written: {PIBB_LNLISX_TXT}")
+    print(f"  Connecting to {ECCRIS_HOST_DESC} {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    sftp = ssh.open_sftp()
 
-    pibb_title = 'P U B L I C   I S L A M I C   B A N K   B E R H A D'
-    write_lnlist_fiss(lnnote1, rdate, PIBB_LNLISR_TXT, pibb_title, mode='w')
-    print(f"  Written FISS section: {PIBB_LNLISR_TXT}")
+    try:
+        for local_path, remote_name in local_files:
+            print(f"  SFTP upload: {local_path.name} -> {remote_name}")
+            sftp.put(str(local_path), remote_name)
+    finally:
+        sftp.close()
+        ssh.close()
+    print("  eCCRIS upload complete.")
 
-    write_lnlist_sector(lnnote2, rdate, PIBB_LNLISR_TXT, pibb_title, mode='a')
-    print(f"  Appended Sector section: {PIBB_LNLISR_TXT}")
-
-    del lnnote1, lnnote2
-    gc.collect()
-    print("PIBB section complete.")
 
 # =============================================================================
 # ENTRY POINT
 # =============================================================================
 
-# if __name__ == '__main__':
-#     run_pbb()
-#     run_pibb()
+# PLACEHOLDER: STEP01 PGM=IEFBR14 / STEP02 PGM=SPLIB136 (JCL)
+#   Original JCL deletes RBP2.B033.LOANLIS1-5.RPS / RBP2.B051.LOANLIS1-5.RPS and runs
+#   SPLIB136 (INFILE=SAP.BANK.LOANLIST.RPS / SAP.PIBB.LOANLIST.RPS, region files
+#   RMDS.OPC.BANKCODE(KLREGION/BGREGION/JBREGION/SBREGION/PPREGION/TTREGION)) to split the RPS report
+#   by region and insert RPS control characters (OUTFIL1-5, RECFM=FBA, LRECL=138).
+#   SPLIB136 is a mainframe load module (RMDS.OPC.LOADLIB) with no source provided, so the
+#   regional split is not reproduced here.
 
 if __name__ == '__main__':
-    print("=== STAGE 1: Converting all SAS inputs to Parquet cache ===")
+    results = {}
 
-    pbb_wk, pbb_rdate, _, _, pbb_loan_cache, pbb_lnnote_cache, pbb_lncomm_cache = \
-        cache_inputs_to_parquet(
-            PBB_LOAN_DIR, "ln",
-            PBB_LNNOTE_FILE, PBB_LNCOMM_FILE,
-            PBB_CACHE_DIR, "PBB"
-        )
+    # Temporary parquet folder: removed in the finally block once both banks are done.
+    _tmp = tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix="EIBMLNLT_")
+    try:
+        print("=== STAGE 1: Converting SAS inputs to temporary Parquet (once, shared by PBB and PIBB) ===")
+        loan_pq, lnnote_pq, lncomm_pq = _prepare_inputs(Path(_tmp.name))
 
-    pibb_wk, pibb_rdate, _, _, pibb_loan_cache, pibb_lnnote_cache, pibb_lncomm_cache = \
-        cache_inputs_to_parquet(
-            PIBB_LOAN_DIR, "iln",
-            PIBB_LNNOTE_FILE, PIBB_LNCOMM_FILE,
-            PIBB_CACHE_DIR, "PIBB"
-        )
+        print("\n=== STAGE 2: Building reports from temporary Parquet ===")
+        for _cfg in BANKS:
+            results[_cfg.bank_code] = run_bank(_cfg, loan_pq, lnnote_pq, lncomm_pq)
+    finally:
+        _tmp.cleanup()
+        print("\nTemporary parquet files removed.")
 
-    print("\n=== STAGE 2: Building reports from cached Parquet ===")
+    print("\n" + "=" * 70)
+    print("GENERATED FILES:")
+    print("=" * 70)
+    for _cfg in BANKS:
+        if results.get(_cfg.bank_code):
+            print(f"  {_cfg.bank_code}: {_cfg.lnlisd_txt}")
+            print(f"        {_cfg.lnlisd_flat}")
+            print(f"        {_cfg.lnlist_txt}")
+        else:
+            print(f"  {_cfg.bank_code}: [FAILED]")
 
-    run_pbb(pbb_rdate, pbb_loan_cache, pbb_lnnote_cache, pbb_lncomm_cache)
-    run_pibb(pibb_rdate, pibb_loan_cache, pibb_lnnote_cache, pibb_lncomm_cache)
+    # SFTP flat TEXT files to eCCRIS (only banks that succeeded)
+    upload_list = [
+        (_cfg.lnlisd_flat, _cfg.remote_name)
+        for _cfg in BANKS if results.get(_cfg.bank_code)
+    ]
+    if upload_list:
+        print("\nUploading flat TEXT files to eCCRIS via SFTP...")
+        sftp_upload_text_files(upload_list)
