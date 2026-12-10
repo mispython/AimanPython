@@ -11,21 +11,20 @@ OD & LN are seperated by ACCTYPE, where;
     If ACCTYPE = LN, then LN. If ACCTYPE = OD, then OD
 """
 
+import atexit
 import gc
+import sys
+import tempfile
+from datetime import datetime, date as _date_cls, timedelta
 from pathlib import Path
 from typing import Optional
-from pyarrow import DataType
-from datetime import datetime, date as _date_cls
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
-
-# from REPTDATE import get_reptdate_values
-# from input_date import get_latest_file
-from GET_BATCH_DATE import get_batch_date_dwh
 
 # Only FISSTYPE/FISSGROUP have explicit PUT(SECTORCD, $fmt.) calls in this
 # program body -- per the dependency-import rule, only these two are
@@ -33,60 +32,68 @@ from GET_BATCH_DATE import get_batch_date_dwh
 from PBBLNFMT import format_fisstype, format_fissgroup
 
 # ============================================================================
-# PATH CONFIGURATION
+# CONTROL FILES (batch dates + SFTP info) -- no GET_BATCH_DATE / EDW_TRANSFORMATION
 # ============================================================================
-# Production Path
-BNM_DIR         = Path("/dwh/dwh_m/tempsource/ln")          # DD BNM      -> SAP.PIBB.SASDATA
-BTBNM_DIR       = Path("/exdwh/host/ibtrade/bt_sasdata")    # DD BTBNM    -> SAP.IBT.SASDATA
-DISPAY_DIR      = Path("/exdwh/host/ln/idispay")            # DD DISPAY   -> SAP.PIBB.DISPAY.WK
-LOAN_DIR        = Path("/sas/ln/dwh/enrichment")            # DD LOAN     -> SAP.PIBB.MNILN(0)
-IDEPOSIT_DIR    = Path("/sas/deposit/dwh/integration")      # DD IDEPOSIT -> SAP.PIBB.MNITB(-1)
-ISASD_DIR       = Path("/exdwh/host/ln/store_sasdata")      # DD ISASD    -> SAP.PIBB.STORE.SASDATA
+BATCH_DATE_CTL_FILE = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+SFTP_CONTROL_FILE   = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
 
-OUTPUT_DIR      = Path("/hosr_pq/mis/output/report/EIIBNW01")
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-BNM_LOAN_CUR_SAS = BNM_DIR      / f"loan{REPTMON}{NOWK}.sas7bdat"                   # 1. BNM.LOAN&REPTMON&NOWK          (Filter by ENTITY_CD = 'PIBB')
-BNM_LOAN_PRV_SAS = BNM_DIR      / f"loan{REPTMON1}{NOWK3}.sas7bdat"                 # 2. BNM.LOAN&REPTMON1&NOWK3        (Filter by ENTITY_CD = 'PIBB')
-BNM_LNWOF_SAS    = BNM_DIR      / f"lnwof{REPTMON}{NOWK}.sas7bdat"                  # 3. BNM.LNWOF&REPTMON&NOWK         (Filter by ENTITY_CD = 'PIBB')
-BNM_LNWOD_SAS    = BNM_DIR      / f"lnwod{REPTMON}{NOWK}.sas7bdat"                  # 4. BNM.LNWOD&REPTMON&NOWK         (Filter by ENTITY_CD = 'PIBB')
-BTBNM_CUR_SAS    = BTBNM_DIR    / f"ibtrad{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"       # 5. BTBNM.IBTRAD&REPTMON&NOWK
-BTBNM_PRV_SAS    = BTBNM_DIR    / f"ibtrad{REPTMON1}{NOWK3}{REPTYEAR}.sas7bdat"     # 6. BTBNM.IBTRAD&REPTMON1&NOWK3
-DISPAY_SAS       = DISPAY_DIR   / f"idispaymth{REPTMON}.sas7bdat"                   # 7. DISPAY.IDISPAYMTH&REPTMON
-LOAN_LNCOMM_SAS  = LOAN_DIR     / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"               # 8. LOAN.LNCOMM                    (Filter by ENTITY_CD = 'PIBB')
-IDEPOSIT_CUR_SAS = IDEPOSIT_DIR / f"intg_dp_acct_current_d{REPTDAY}.sas7bdat"       # 9. IDEPOSIT.CURRENT               (Filter by ENTITY_CD = 'PIBB')
-ISASD_LOAN_SAS   = ISASD_DIR    / f"iloan{REPTMON}.sas7bdat"                        # 10. ISASD.LOAN&REPTMON
+def get_batch_date_dwh(source_system_cd: str) -> str:
+    """Return BATCH_DTTM ("YYYY-MM-DD HH:MM:SS") for SOURCE_SYSTEM_CD from the DWH control file."""
+    if not BATCH_DATE_CTL_FILE.exists():
+        raise FileNotFoundError(f"Batch date control file not found: {BATCH_DATE_CTL_FILE}")
 
-# # Testing Path
-# BASE_DIR   = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-# STG_DIR    = Path("/stgsrcsys/host/uat/AII")
+    ctl = pd.read_sas(BATCH_DATE_CTL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
 
-# INPUT_DIR  = BASE_DIR / "input" / "prod"
-# CACHE_DIR  = BASE_DIR / "input" / "cache" / "EIIBNW01"      # parquet cache co-located with sources
-# OUTPUT_DIR = BASE_DIR / "output" / "EIIBNW01"
+    rows = ctl.loc[ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip() == source_system_cd]
+    if rows.empty:
+        raise RuntimeError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {BATCH_DATE_CTL_FILE}")
 
-# Library-equivalent subfolders (mirrors the JCL DD statements)
-# ISASD_DIR    = STG_DIR / "EIIBNW01" / "ISASD"       # DD ISASD    -> SAP.PIBB.STORE.SASDATA
-# BNM_DIR      = STG_DIR / "EIIBNW01" / "BNM"         # DD BNM      -> SAP.PIBB.SASDATA
-# DISPAY_DIR   = STG_DIR / "EIIBNW01" / "DISPAY"      # DD DISPAY   -> SAP.PIBB.DISPAY.WK
-# LOAN_DIR     = STG_DIR                              # DD LOAN     -> SAP.PIBB.MNILN(0)
-# BTBNM_DIR    = INPUT_DIR / "btrade"                 # DD BTBNM    -> SAP.IBT.SASDATA         /dwh/ibtrade
-# IDEPOSIT_DIR = INPUT_DIR / "deposit"                # DD IDEPOSIT -> SAP.PIBB.MNITB(-1)      /dwh/idp_ca
+    batch_dttm = pd.to_datetime(rows.iloc[0]["BATCH_DTTM"])
+    return batch_dttm.strftime("%Y-%m-%d %H:%M:%S")
 
-# for _d in (ISASD_DIR, BNM_DIR, BTBNM_DIR, DISPAY_DIR, IDEPOSIT_DIR, LOAN_DIR, OUTPUT_DIR, CACHE_DIR):
-#     _d.mkdir(parents=True, exist_ok=True)
+
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row from the DWH SFTP control file."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl = pd.read_sas(SFTP_CONTROL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError("SFTP control file is missing columns: " + ", ".join(missing_columns))
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}")
+
+    row = rows.iloc[0]
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id = clean(row["SFTP_ID"])
+    sftp_pw = clean(row["SFTP_PW"])
+    host_ip = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [n for n, v in (("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)) if not v]
+    if empty_values:
+        raise RuntimeError(f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}")
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
 
 # ============================================================================
-# STEP 1: REPORT DATE + WEEK DERIVATION (now from batch control)
+# STEP 1: REPORT DATE + WEEK DERIVATION (batch control, SOURCE_SYSTEM_CD = LN)
 # ============================================================================
 print("Step 1: Deriving report date and week parameters...")
 
 SOURCE_SYSTEM = 'LN'
 
-# Fetch batch date string (format: "YYYY-MM-DD HH:MM:SS")
 batch_date_str = get_batch_date_dwh(SOURCE_SYSTEM)
-
-# Parse to datetime
 _reptdate_dt = datetime.strptime(batch_date_str, "%Y-%m-%d %H:%M:%S")
 _reptdate = _reptdate_dt.date()                     # equivalent of LOAN.REPTDATE
 
@@ -115,8 +122,10 @@ if _mm2 == 0:
 REPTMON  = f"{_mm:02d}"
 REPTMON1 = f"{_mm1:02d}"
 REPTMON2 = f"{_mm2:02d}"
-REPTYEAR = str(_reptdate.year)
+REPTYEAR = f"{_reptdate.year % 100:02d}"           # 2-digit year, used in IBTRAD file names
+REPTYEAR1 = f"{(_reptdate.year - 1) % 100:02d}" if (NOWK == '1' and _mm == 1) else REPTYEAR
 REPTDAY  = f"{_reptdate.day:02d}"
+IDEPOSIT_DAY = f"{(_reptdate - timedelta(days=1)).day:02d}"      # MNITB(-1) = previous generation
 RDATE    = _reptdate.strftime("%d/%m/%y")          # DDMMYY8.
 FILDATE  = _reptdate.strftime("%d/%m/%Y")          # DDMMYY10.
 _sdate   = _date_cls(_reptdate.year, _mm, SDD)
@@ -125,6 +134,66 @@ SDATE    = _sdate.strftime("%d/%m/%y")             # DDMMYY8.
 print(f"  REPTDATE : {RDATE}   NOWK={NOWK} NOWK1={NOWK1} NOWK2={NOWK2} NOWK3={NOWK3}")
 print(f"  REPTMON  : {REPTMON}  REPTMON1={REPTMON1}  REPTMON2={REPTMON2}")
 print(f"  SDATE    : {SDATE}")
+
+# ============================================================================
+# PATH CONFIGURATION
+# ============================================================================
+# Production Path
+BNM_DIR         = Path("/dwh/dwh_m/tempsource/ln")          # DD BNM      -> SAP.PIBB.SASDATA
+BTBNM_DIR       = Path("/exdwh/host/ibtrade/bt_sasdata")    # DD BTBNM    -> SAP.IBT.SASDATA
+DISPAY_DIR      = Path("/exdwh/host/ln/idispay_wk")         # DD DISPAY   -> SAP.PIBB.DISPAY.WK
+LOAN_DIR        = Path("/sas/ln/dwh/enrichment")            # DD LOAN     -> SAP.PIBB.MNILN(0)
+IDEPOSIT_DIR    = Path("/sas/deposit/dwh/integration")      # DD IDEPOSIT -> SAP.PIBB.MNITB(-1)
+ISASD_DIR       = Path("/exdwh/host/ln/store_sasdata")      # DD ISASD    -> SAP.PIBB.STORE.SASDATA
+
+OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIIBNW01")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Temporary Parquet area -- created for this run only, removed at the end
+# (and by atexit if the program fails part-way).  None = system temp.
+TEMP_DIR   = None
+_TEMP_ROOT = tempfile.TemporaryDirectory(prefix="EIIBNW01_", dir=TEMP_DIR)
+CACHE_DIR  = Path(_TEMP_ROOT.name)
+atexit.register(_TEMP_ROOT.cleanup)
+
+BNM_LOAN_CUR_SAS = BNM_DIR      / f"loan{REPTMON}{NOWK}.sas7bdat"                   # 1. BNM.LOAN&REPTMON&NOWK          (Filter by ENTITY_CD = 'PIBB')
+BNM_LOAN_PRV_SAS = BNM_DIR      / f"loan{REPTMON1}{NOWK3}.sas7bdat"                 # 2. BNM.LOAN&REPTMON1&NOWK3        (Filter by ENTITY_CD = 'PIBB')
+BNM_LNWOF_SAS    = BNM_DIR      / f"lnwof{REPTMON}{NOWK}.sas7bdat"                  # 3. BNM.LNWOF&REPTMON&NOWK         (Filter by ENTITY_CD = 'PIBB')
+BNM_LNWOD_SAS    = BNM_DIR      / f"lnwod{REPTMON}{NOWK}.sas7bdat"                  # 4. BNM.LNWOD&REPTMON&NOWK         (Filter by ENTITY_CD = 'PIBB')
+BTBNM_CUR_SAS    = BTBNM_DIR    / f"ibtrad{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"       # 5. BTBNM.IBTRAD&REPTMON&NOWK
+BTBNM_PRV_SAS    = BTBNM_DIR    / f"ibtrad{REPTMON1}{NOWK3}{REPTYEAR1}.sas7bdat"    # 6. BTBNM.IBTRAD&REPTMON1&NOWK3
+DISPAY_SAS       = DISPAY_DIR   / f"idispaymth{REPTMON}.sas7bdat"                   # 7. DISPAY.IDISPAYMTH&REPTMON
+LOAN_LNCOMM_SAS  = LOAN_DIR     / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"               # 8. LOAN.LNCOMM                    (Filter by ENTITY_CD = 'PIBB')
+IDEPOSIT_CUR_SAS = IDEPOSIT_DIR / f"intg_dp_acct_current_d{IDEPOSIT_DAY}.sas7bdat"  # 9. IDEPOSIT.CURRENT (MNITB(-1))   (Filter by ENTITY_CD = 'PIBB')
+ISASD_LOAN_SAS   = ISASD_DIR    / f"iloan{REPTMON}.sas7bdat"                        # 10. ISASD.LOAN&REPTMON
+
+# # Testing Path
+# BASE_DIR   = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
+# STG_DIR    = Path("/stgsrcsys/host/uat/AII")
+
+# INPUT_DIR  = BASE_DIR / "input" / "prod"
+# CACHE_DIR  = BASE_DIR / "input" / "cache" / "EIIBNW01"      # parquet cache co-located with sources
+# OUTPUT_DIR = BASE_DIR / "output" / "EIIBNW01"
+
+# Library-equivalent subfolders (mirrors the JCL DD statements)
+# ISASD_DIR    = STG_DIR / "EIIBNW01" / "ISASD"       # DD ISASD    -> SAP.PIBB.STORE.SASDATA
+# BNM_DIR      = STG_DIR / "EIIBNW01" / "BNM"         # DD BNM      -> SAP.PIBB.SASDATA
+# DISPAY_DIR   = STG_DIR / "EIIBNW01" / "DISPAY"      # DD DISPAY   -> SAP.PIBB.DISPAY.WK
+# LOAN_DIR     = STG_DIR                              # DD LOAN     -> SAP.PIBB.MNILN(0)
+# BTBNM_DIR    = INPUT_DIR / "btrade"                 # DD BTBNM    -> SAP.IBT.SASDATA         /dwh/ibtrade
+# IDEPOSIT_DIR = INPUT_DIR / "deposit"                # DD IDEPOSIT -> SAP.PIBB.MNITB(-1)      /dwh/idp_ca
+
+# for _d in (ISASD_DIR, BNM_DIR, BTBNM_DIR, DISPAY_DIR, IDEPOSIT_DIR, LOAN_DIR, OUTPUT_DIR, CACHE_DIR):
+#     _d.mkdir(parents=True, exist_ok=True)
+
+OUTPUT_FILE   = OUTPUT_DIR / f"EIIBNW01_{REPTMON}{NOWK}{REPTYEAR}.txt"        # SAP.PIBB.EIIBNW01.TEXT (no date in SAS name -> none here)
+REMOTE_FILE   = f"EIIBNM01_WK{NOWK}.TXT"           # remote name from the JCL SFTP step (no date)
+
+# DRR (Data Report Repository) SFTP target, from the JCL SFTP step
+DRR_HOST_DESC  = "Data Report Repository (DRR)"
+DRR_REMOTE_DIR = "/FD-BNM REPORTING/PIBB/BNM RPTG/BNM RPTG_SUB"
+
+ENTITY_CD_FILTER = "PIBB"
 
 # ============================================================================
 # MACRO-VARIABLE-EQUIVALENT PRODUCT LISTS
@@ -163,6 +232,7 @@ PRODESC_ORDER = {
 # INPUT FILE PATHS  (10 physical .sas7bdat inputs; filenames are deterministic
 # from REPTMON/NOWK/REPTMON1/NOWK3 derived above)
 # ============================================================================
+# # Testing Files
 # ISASD_LOAN_SAS   = ISASD_DIR    / f"loan07.sas7bdat"          # 1. ISASD.LOAN&REPTMON
 # BNM_LOAN_CUR_SAS = BNM_DIR      / f"loan074.sas7bdat"         # 2. BNM.LOAN&REPTMON&NOWK
 # BNM_LOAN_PRV_SAS = BNM_DIR      / f"loan073.sas7bdat"         # 3. BNM.LOAN&REPTMON1&NOWK3
@@ -174,100 +244,228 @@ PRODESC_ORDER = {
 # BTBNM_CUR_SAS    = BTBNM_DIR    / f"ibtrad07426.sas7bdat"     # 9. BTBNM.IBTRAD&REPTMON&NOWK
 # BTBNM_PRV_SAS    = BTBNM_DIR    / f"ibtrad07326.sas7bdat"     # 10. BTBNM.IBTRAD&REPTMON1&NOWK3
 
-OUTPUT_FILE = OUTPUT_DIR / "EIIBNW01.txt"          # SAP.PIBB.EIIBNW01.TEXT (fixed name, no date suffix)
-SFTP_CTL_FILE = OUTPUT_DIR / f"EIIBNM01_WK{NOWK}.txt"  # renamed remote filename used at FTP step (transport only)
-
 # ============================================================================
-# PARQUET CACHE HELPERS  (mirrors EIBDLN1M.py chunked-conversion pattern)
+# TEMPORARY PARQUET HELPERS  (convert once per run, read via parquet, drop at end)
 # ============================================================================
 CHUNK_ROWS = 500_000
 PAGE_SIZE  = 60
 
-
-def _cache_path(sas_path: Path) -> Path:
-    return CACHE_DIR / (sas_path.stem + ".parquet")
-
-
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return cache_path.exists() and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
+# (sas_path, entity_filter) -> temp parquet path. Guarantees one conversion per input per run.
+_PQ_REGISTRY: dict = {}
 
 
 def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    """Stream a .sas7bdat into Parquet using a schema‑locked chunked writer.
-       Always creates a Parquet file – even if the SAS dataset is empty.
+    """Stream a .sas7bdat into Parquet using a schema-locked chunked writer.
+       Always creates a Parquet file -- even if the SAS dataset is empty.
     """
     print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
     writer = None
+    schema = None
     total = 0
-    had_data = False
 
-    # Read in chunks to handle large files
     reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
+    try:
+        for chunk in reader:
+            # Force text columns to string so an all-null first chunk doesn't lock a null type
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
 
-    for chunk in reader:
-        had_data = True
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
+            else:
+                cast_arrays = []
+                for field in schema:
+                    col = table.column(field.name)
+                    if col.type != field.type:
+                        try:
+                            col = col.cast(field.type, safe=False)
+                        except Exception as e:
+                            print(f"  [{tag}] WARNING: cannot cast '{field.name}': {e} -> nulls")
+                            col = pa.nulls(len(col), type=field.type)
+                    cast_arrays.append(col)
+                table = pa.Table.from_arrays(cast_arrays, schema=schema)
 
-        if writer is None:
-            # First chunk: create writer with this table's schema
-            writer = pq.ParquetWriter(cache_path, table.schema, compression="snappy")
+            writer.write_table(table)
+            total += len(chunk)
+            del chunk, table
+            gc.collect()
+    finally:
+        if writer is not None:
+            writer.close()
+
+    if writer is None:
+        # No data at all -- still write a Parquet file carrying the column definitions
+        df_empty = pd.read_sas(sas_path, encoding="latin1")
+        for col in df_empty.columns[df_empty.dtypes == object]:
+            df_empty[col] = df_empty[col].astype("string")
+        pq.write_table(pa.Table.from_pandas(df_empty, preserve_index=False),
+                       cache_path, compression="snappy")
+
+    print(f"  [{tag}] Done -- {total:,} rows converted.")
+
+
+def ensure_cached(sas_path: Path, tag: str, entity_filter: bool = False) -> Path:
+    """Convert a .sas7bdat to a temporary Parquet file once per run and return its path.
+
+    entity_filter=True keeps only ENTITY_CD = 'PIBB' rows in the Parquet file.
+    """
+    key = (str(sas_path), entity_filter)
+    if key in _PQ_REGISTRY:
+        print(f"  [{tag}] Already converted this run -- reusing temporary Parquet.")
+        return _PQ_REGISTRY[key]
+
+    if not sas_path.exists():
+        raise FileNotFoundError(f"[{tag}] Input file not found: {sas_path}")
+
+    pq_path = CACHE_DIR / f"{sas_path.stem}.parquet"
+
+    if entity_filter:
+        raw_path = CACHE_DIR / f"{sas_path.stem}_raw.parquet"
+        sas_to_parquet(sas_path, raw_path, tag)
+        con = duckdb.connect(database=":memory:")
+        try:
+            con.execute(f"""
+                COPY (
+                    SELECT * FROM read_parquet('{raw_path.as_posix()}')
+                    WHERE TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) = '{ENTITY_CD_FILTER}'
+                ) TO '{pq_path.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)
+            """)
+            kept = con.execute(
+                f"SELECT COUNT(*) FROM read_parquet('{pq_path.as_posix()}')"
+            ).fetchone()[0]
+        finally:
+            con.close()
+        raw_path.unlink()
+        print(f"  [{tag}] ENTITY_CD = '{ENTITY_CD_FILTER}' filter kept {kept:,} rows.")
+    else:
+        sas_to_parquet(sas_path, pq_path, tag)
+
+    _PQ_REGISTRY[key] = pq_path
+    return pq_path
+
+
+# ============================================================================
+# SAS-FIDELITY HELPERS
+# ============================================================================
+_SME_CODES  = {"41", "42", "43", "44", "46", "47", "48", "49", "51", "52", "53", "54"}
+_FBE_CODES  = {"87", "88", "89"}
+_DNBFI_VALS = {"1", "2", "3"}
+
+
+def _code_str(v) -> str:
+    """CUSTCD / DNBFISME as a comparable string: 41.0 -> '41', missing -> ''."""
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    f = float(v)
+    return str(int(f)) if f.is_integer() else str(f)
+
+
+def _codes(s: pd.Series) -> pd.Series:
+    return s.map(_code_str)
+
+
+def _code_pl(df: pl.DataFrame, col: str) -> pl.Expr:
+    """Polars version of _code_str (numeric -> Int64 -> Utf8, text -> stripped)."""
+    if df.schema[col].is_numeric():
+        return pl.col(col).cast(pl.Int64, strict=False).cast(pl.Utf8).fill_null("")
+    return pl.col(col).cast(pl.Utf8).str.strip_chars().fill_null("")
+
+
+def pl_join(left: pl.DataFrame, right: pl.DataFrame, on, how: str, **kwargs) -> pl.DataFrame:
+    """Polars join where NULL keys match each other (SAS MERGE matches missing to missing)."""
+    try:
+        return left.join(right, on=on, how=how, nulls_equal=True, **kwargs)
+    except TypeError:                       # Polars < 1.24
+        return left.join(right, on=on, how=how, join_nulls=True, **kwargs)
+
+
+def _ssum(col: str) -> pl.Expr:
+    """PROC SUMMARY SUM=: missing (not 0) when every value in the group is missing."""
+    return (pl.when(pl.col(col).count() > 0).then(pl.col(col).sum()).otherwise(None)).alias(col)
+
+
+def _present(df: pl.DataFrame, cols: list) -> pl.Expr:
+    """True where every CLASS column is non-missing (PROC SUMMARY/TABULATE without MISSING drops the rest)."""
+    expr = pl.lit(True)
+    for c in cols:
+        if df.schema[c] == pl.Utf8:
+            expr = expr & pl.col(c).is_not_null() & (pl.col(c).str.strip_chars() != "")
         else:
-            # Subsequent chunks: cast columns to match the original schema
-            cast_arrays = []
-            for field in writer.schema:
-                col = table.column(field.name)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: cannot cast '{field.name}': {e} -> nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=writer.schema)
-
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
-
-    if writer:
-        writer.close()
-    else:
-        # No data at all – create an empty Parquet file with the correct schema
-        # Read the full file (which has 0 rows) to get the column definitions
-        df_empty = pd.read_sas(sas_path, encoding="latin1")   # reads 0 rows but gives schema
-        empty_table = pa.Table.from_pandas(df_empty, preserve_index=False)
-        writer_empty = pq.ParquetWriter(cache_path, empty_table.schema, compression="snappy")
-        writer_empty.write_table(empty_table)
-        writer_empty.close()
-
-    print(f"  [{tag}] Done -- {total:,} rows cached.")
+            expr = expr & pl.col(c).is_not_null()
+    return expr
 
 
-def ensure_cached(sas_path: Path, tag: str) -> Path:
-    cache_path = _cache_path(sas_path)
-    if not _cache_is_fresh(sas_path, cache_path):
-        sas_to_parquet(sas_path, cache_path, tag)
-    else:
-        print(f"  [{tag}] Cache fresh -- skipping conversion.")
-    return cache_path
+def sas_merge(left: pl.DataFrame, right: pl.DataFrame, by: list) -> pl.DataFrame:
+    """SAS `MERGE left right; BY by;` including many-to-many BY groups.
+
+    Emulates the program data vector: rows are paired by position inside a BY group,
+    the shorter side keeps its last values, later-dataset values overwrite earlier ones
+    (even when missing), and everything is reset to missing at each new BY group.
+    Adds __A / __B (IN= flags: 1 when that input has the BY group).
+    """
+    left = left.with_columns([pl.col(c).cast(right.schema[c], strict=False)
+                              for c in left.columns if c in right.columns])
+    all_cols = list(left.columns) + [c for c in right.columns if c not in left.columns]
+    schema = {c: (right.schema[c] if c in right.columns else left.schema[c]) for c in all_cols}
+    schema["__A"], schema["__B"] = pl.Int8, pl.Int8
+
+    def _group(df: pl.DataFrame) -> dict:
+        groups: dict = {}
+        for row in df.iter_rows(named=True):
+            groups.setdefault(tuple(row[k] for k in by), []).append(row)
+        return groups
+
+    lg, rg = _group(left), _group(right)
+    out = []
+    for key in sorted(lg.keys() | rg.keys(), key=lambda k: tuple((v is not None, v) for v in k)):
+        lrows, rrows = lg.get(key, []), rg.get(key, [])
+        pdv = dict.fromkeys(all_cols)
+        for i in range(max(len(lrows), len(rrows))):
+            if i < len(lrows):
+                pdv.update(lrows[i])
+            if i < len(rrows):
+                pdv.update(rrows[i])
+            out.append({**pdv, "__A": int(bool(lrows)), "__B": int(bool(rrows))})
+    return pl.DataFrame(out, schema=schema)
+
+
+def _sme_splits(df: pl.DataFrame):
+    """Return (sme, dbe, dnbfi, fbe) subsets using the SAS CUSTCD / DNBFISME IN-lists."""
+    cols = [c for c in ("CUSTCD", "DNBFISME") if c in df.columns]
+    pdf = df.select(cols).to_pandas()
+    empty = pd.Series("", index=pdf.index, dtype=object)
+    cust  = _codes(pdf["CUSTCD"])   if "CUSTCD"   in pdf.columns else empty
+    dnbfi = _codes(pdf["DNBFISME"]) if "DNBFISME" in pdf.columns else empty
+    masks = (
+        cust.isin(_SME_CODES | _FBE_CODES) | dnbfi.isin(_DNBFI_VALS),
+        cust.isin(_SME_CODES),
+        dnbfi.isin(_DNBFI_VALS),
+        cust.isin(_FBE_CODES),
+    )
+    return tuple(df.filter(pl.Series(m.to_numpy())) for m in masks)
 
 
 # ============================================================================
-# STEP 2: CACHE ALL 10 INPUTS TO PARQUET
+# STEP 2: CONVERT ALL INPUTS TO TEMPORARY PARQUET (once each)
 # ============================================================================
-print("\nStep 2: Caching SAS inputs to Parquet (if needed)...")
+print("\nStep 2: Converting SAS inputs to temporary Parquet...")
 
 ISASD_LOAN_PQ   = ensure_cached(ISASD_LOAN_SAS,   "ISASD_LOAN")
-BNM_LOAN_CUR_PQ = ensure_cached(BNM_LOAN_CUR_SAS, "BNM_LOAN_CUR")
-BNM_LOAN_PRV_PQ = ensure_cached(BNM_LOAN_PRV_SAS, "BNM_LOAN_PRV")
-BNM_LNWOF_PQ    = ensure_cached(BNM_LNWOF_SAS,    "BNM_LNWOF")
-BNM_LNWOD_PQ    = ensure_cached(BNM_LNWOD_SAS,    "BNM_LNWOD")
+BNM_LOAN_CUR_PQ = ensure_cached(BNM_LOAN_CUR_SAS, "BNM_LOAN_CUR", entity_filter=True)
+BNM_LOAN_PRV_PQ = ensure_cached(BNM_LOAN_PRV_SAS, "BNM_LOAN_PRV", entity_filter=True)
+BNM_LNWOF_PQ    = ensure_cached(BNM_LNWOF_SAS,    "BNM_LNWOF",    entity_filter=True)
+BNM_LNWOD_PQ    = ensure_cached(BNM_LNWOD_SAS,    "BNM_LNWOD",    entity_filter=True)
 DISPAY_PQ       = ensure_cached(DISPAY_SAS,       "DISPAY")
-IDEPOSIT_CUR_PQ = ensure_cached(IDEPOSIT_CUR_SAS, "IDEPOSIT_CUR")
-LOAN_LNCOMM_PQ  = ensure_cached(LOAN_LNCOMM_SAS,  "LOAN_LNCOMM")
+LOAN_LNCOMM_PQ  = ensure_cached(LOAN_LNCOMM_SAS,  "LOAN_LNCOMM",  entity_filter=True)
 BTBNM_CUR_PQ    = ensure_cached(BTBNM_CUR_SAS,    "BTBNM_CUR")
-BTBNM_PRV_PQ    = ensure_cached(BTBNM_PRV_SAS,    "BTBNM_PRV")
+
+# Only read by the NOWK <> 1 branches of %WKLY / %BTWKLY
+IDEPOSIT_CUR_PQ = ensure_cached(IDEPOSIT_CUR_SAS, "IDEPOSIT_CUR", entity_filter=True) if NOWK != '1' else None
+BTBNM_PRV_PQ    = ensure_cached(BTBNM_PRV_SAS,    "BTBNM_PRV")                        if NOWK != '1' else None
 
 # Shared column set across all "LOAN family" datasets (ISASD.LOAN, BNM.LOAN,
 # BNM.LNWOF, BNM.LNWOD) -- inferred from every variable referenced downstream
@@ -317,7 +515,7 @@ loandm = con.execute(f"""
     SELECT {select_clause}
     FROM read_parquet('{ISASD_LOAN_PQ}') d
     LEFT JOIN read_parquet('{BNM_LOAN_CUR_PQ}') m
-        ON d.ACCTNO = m.ACCTNO AND d.NOTENO = m.NOTENO
+        ON d.ACCTNO = m.ACCTNO AND d.NOTENO IS NOT DISTINCT FROM m.NOTENO
     WHERE m.ACCTNO IS NULL
 """).pl()
 
@@ -334,6 +532,7 @@ print(f"  LOANDM rows: {len(loandm):,}")
 # ============================================================================
 print("\nStep 4: Building loan_merged (5-way last-dataset-wins merge)...")
 
+
 def arrow_to_duckdb(pa_type) -> str:
     if pa.types.is_integer(pa_type):
         return "BIGINT"
@@ -347,6 +546,7 @@ def arrow_to_duckdb(pa_type) -> str:
         return "TIMESTAMP"
     else:
         return "VARCHAR"
+
 
 def polars_to_duckdb(polars_dtype) -> str:
     if polars_dtype in (pl.Int64, pl.Int32):
@@ -385,34 +585,24 @@ for col in LOAN_FAMILY_COLS:
     else:
         target_types[col] = "VARCHAR"   # fallback
 
-# Build COALESCE clause with explicit casts, only including sources that have the column
-coalesce_parts = []
+# Per column: the LAST dataset (in MERGE order) that has the BY group wins, even when its value is missing
+_sources = [("lnwod", lnwod_schema), ("lnwof", lnwof_schema), ("mloan", mloan_schema), ("prev", prev_schema)]
+case_parts = []
 for c in LOAN_FAMILY_COLS:
     if c in ("ACCTNO", "NOTENO"):
         continue
     t = target_types[c]
-    source_exprs = []
-    # Precedence order: lnwod -> lnwof -> mloan -> prev -> loandm
-    for src, src_schema in [("lnwod", lnwod_schema), ("lnwof", lnwof_schema),
-                            ("mloan", mloan_schema), ("prev", prev_schema)]:
-        if c in src_schema.names:
-            source_exprs.append(f"CAST({src}.{c} AS {t})")
-    # Check loandm (Polars DataFrame)
+    if c == "ACCTYPE" and not any(c in s.names for _, s in _sources):
+        case_parts.append("CASE WHEN keys.ACCTNO BETWEEN 3000000000 AND 3999999999 THEN 'OD' ELSE 'LN' END AS ACCTYPE")
+        continue
+    whens = [f"WHEN {src}.ACCTNO IS NOT NULL THEN CAST({src}.{c} AS {t})"
+             for src, s in _sources if c in s.names]
     if c in loandm_schema:
-        source_exprs.append(f"CAST(loandm.{c} AS {t})")
-    
-    # Build COALESCE or fallback to NULL if no source has the column
-    if source_exprs:
-        coalesce_expr = f"COALESCE({', '.join(source_exprs)}) AS {c}"
-    else:
-        coalesce_expr = f"NULL::{t} AS {c}"   # should never happen
-    coalesce_parts.append(coalesce_expr)
+        whens.append(f"WHEN loandm.ACCTNO IS NOT NULL THEN CAST(loandm.{c} AS {t})")
+    case_parts.append(f"CASE {' '.join(whens)} END AS {c}")
 
-coalesce_cols = ", ".join(coalesce_parts)
-
-# Execute the merge query
 con = duckdb.connect(database=":memory:")
-con.register("loandm", loandm.to_pandas())
+con.register("loandm", loandm.to_arrow())
 
 loan_merged = con.execute(f"""
     WITH keys AS (
@@ -426,13 +616,13 @@ loan_merged = con.execute(f"""
         UNION
         SELECT ACCTNO, NOTENO FROM read_parquet('{BNM_LNWOD_PQ}')
     )
-    SELECT keys.ACCTNO, keys.NOTENO, {coalesce_cols}
+    SELECT keys.ACCTNO, keys.NOTENO, {', '.join(case_parts)}
     FROM keys
-    LEFT JOIN loandm                                 loandm ON keys.ACCTNO = loandm.ACCTNO AND keys.NOTENO = loandm.NOTENO
-    LEFT JOIN read_parquet('{BNM_LOAN_PRV_PQ}')       prev   ON keys.ACCTNO = prev.ACCTNO   AND keys.NOTENO = prev.NOTENO
-    LEFT JOIN read_parquet('{BNM_LOAN_CUR_PQ}')       mloan  ON keys.ACCTNO = mloan.ACCTNO  AND keys.NOTENO = mloan.NOTENO
-    LEFT JOIN read_parquet('{BNM_LNWOF_PQ}')          lnwof  ON keys.ACCTNO = lnwof.ACCTNO  AND keys.NOTENO = lnwof.NOTENO
-    LEFT JOIN read_parquet('{BNM_LNWOD_PQ}')          lnwod  ON keys.ACCTNO = lnwod.ACCTNO  AND keys.NOTENO = lnwod.NOTENO
+    LEFT JOIN loandm                            loandm ON keys.ACCTNO = loandm.ACCTNO AND keys.NOTENO IS NOT DISTINCT FROM loandm.NOTENO
+    LEFT JOIN read_parquet('{BNM_LOAN_PRV_PQ}') prev   ON keys.ACCTNO = prev.ACCTNO   AND keys.NOTENO IS NOT DISTINCT FROM prev.NOTENO
+    LEFT JOIN read_parquet('{BNM_LOAN_CUR_PQ}') mloan  ON keys.ACCTNO = mloan.ACCTNO  AND keys.NOTENO IS NOT DISTINCT FROM mloan.NOTENO
+    LEFT JOIN read_parquet('{BNM_LNWOF_PQ}')    lnwof  ON keys.ACCTNO = lnwof.ACCTNO  AND keys.NOTENO IS NOT DISTINCT FROM lnwof.NOTENO
+    LEFT JOIN read_parquet('{BNM_LNWOD_PQ}')    lnwod  ON keys.ACCTNO = lnwod.ACCTNO  AND keys.NOTENO IS NOT DISTINCT FROM lnwod.NOTENO
 """).pl()
 
 con.close()
@@ -450,7 +640,7 @@ dispay_rounded = con.execute(f"""
     SELECT
         ACCTNO, NOTENO,
         ROUND(DISBURSE, 2) AS DISBURSE,
-        ROUND(REPAID,   2) AS REPAID,
+        ROUND(REPAID,   2) AS REPAID
     FROM read_parquet('{DISPAY_PQ}')
     WHERE DISBURSE > 0 OR REPAID > 0
 """).pl()
@@ -485,9 +675,9 @@ print(f"  DISPAY(rounded) rows: {len(dispay_rounded):,}   PREVDISPAY rows: {len(
 print("\nStep 6: Building final DISPAY dataset (inner-joined on loan A & dispay B)...")
 
 con = duckdb.connect(database=":memory:")
-con.register("loan_merged", loan_merged.to_pandas())
-con.register("dispay_rounded", dispay_rounded.to_pandas())
-con.register("prevdispay", prevdispay.to_pandas())
+con.register("loan_merged", loan_merged.to_arrow())
+con.register("dispay_rounded", dispay_rounded.to_arrow())
+con.register("prevdispay", prevdispay.to_arrow())
 
 dispay_final = con.execute("""
     SELECT
@@ -497,8 +687,8 @@ dispay_final = con.execute("""
         b.DISBURSE, b.REPAID,
         p.PREDISBURSE, p.PREREPAID
     FROM loan_merged a
-    INNER JOIN dispay_rounded b ON a.ACCTNO = b.ACCTNO AND a.NOTENO = b.NOTENO
-    LEFT JOIN prevdispay p ON a.ACCTNO = p.ACCTNO AND a.NOTENO = p.NOTENO
+    INNER JOIN dispay_rounded b ON a.ACCTNO = b.ACCTNO AND a.NOTENO IS NOT DISTINCT FROM b.NOTENO
+    LEFT JOIN prevdispay p      ON a.ACCTNO = p.ACCTNO AND a.NOTENO IS NOT DISTINCT FROM p.NOTENO
 """).pl()
 
 con.close()
@@ -522,37 +712,16 @@ lncomm = con.execute(f"""
     FROM read_parquet('{LOAN_LNCOMM_PQ}')
 """).pl()
 
+_cur_cols = set(pq.read_schema(BNM_LOAN_CUR_PQ).names)
+_sel7 = [c for c in LOAN_FAMILY_COLS if c != "ACCTYPE"]
+_sel7.append("ACCTYPE" if "ACCTYPE" in _cur_cols else
+             "CASE WHEN ACCTNO BETWEEN 3000000000 AND 3999999999 THEN 'OD' ELSE 'LN' END AS ACCTYPE")
+_sel7.append("NOACCT" if "NOACCT" in _cur_cols else "CAST(NULL AS DOUBLE) AS NOACCT")
+
 loan_raw_current = con.execute(f"""
-    SELECT {', '.join(LOAN_FAMILY_COLS)}
+    SELECT {', '.join(_sel7)}
     FROM read_parquet('{BNM_LOAN_CUR_PQ}')
 """).pl()
-
-# # Build the column list, but replace ACCTYPE with the derived CASE expression
-# cols = []
-# for c in LOAN_FAMILY_COLS:
-#     if c == "ACCTYPE":
-#         cols.append(f"""
-#             CASE 
-#                 WHEN ACCTNO >= 3000000000 AND ACCTNO <= 3999999999 THEN 'OD'
-#                 ELSE 'LN'
-#             END AS ACCTYPE
-#         """)
-#     else:
-#         cols.append(c)
-
-# loan_raw_current = con.execute(f"""
-#     SELECT {', '.join(cols)}
-#     FROM read_parquet('{BNM_LOAN_CUR_PQ}')
-# """).pl()
-
-# --- DEBUG: Check ACCTNO range and derived ACCTYPE ---
-print("  DEBUG: ACCTNO range in loan_raw_current:")
-print(f"    min ACCTNO: {loan_raw_current['ACCTNO'].min()}")
-print(f"    max ACCTNO: {loan_raw_current['ACCTNO'].max()}")
-print("  DEBUG: Derived ACCTYPE distribution:")
-print(loan_raw_current.group_by("ACCTYPE").len())
-print("  DEBUG: Sample rows (ACCTNO, ACCTYPE):")
-print(loan_raw_current.select(["ACCTNO", "ACCTYPE"]).head(10))
 
 con.close()
 gc.collect()
@@ -564,234 +733,157 @@ print(f"  LNCOMM rows: {len(lncomm):,}   raw current LOAN rows: {len(loan_raw_cu
 print("\nStep 8: Building ALM / ALMBT (loan classification + NOACCT logic)...")
 
 con = duckdb.connect(database=":memory:")
-con.register("loan_raw_current", loan_raw_current.to_pandas())
-con.register("lncomm", lncomm.to_pandas())
+con.register("loan_raw_current", loan_raw_current.to_arrow())
+con.register("lncomm", lncomm.to_arrow())
 
-# Debug: check PAIDIND distribution
-print("  DEBUG: Rows in loan_raw_current before filtering:", len(loan_raw_current))
-print("  DEBUG: PAIDIND distribution in loan_raw_current:")
-print(loan_raw_current.group_by("PAIDIND").len())
-
-alm_base_pd = con.execute("""
+# SAS missing < any number, missing ^= 0: modelled with COALESCE(x, -1e300)
+alm_base = con.execute("""
+    WITH base AS (
+        SELECT
+            l.ACCTNO, l.NOTENO, l.FISSPURP, l.PRODUCT, l.NOTETERM, l.EARNTERM,
+            l.BALANCE AS ORIBAL, l.BAL_AFT_EIR AS BALANCE,
+            l.PAIDIND, l.APPRDATE, l.APPRLIM2, l.PRODCD, l.CUSTCD, l.AMTIND,
+            l.SECTORCD, l.ACCTYPE, l.BRANCH, l.DNBFISME, l.COMMNO,
+            l.EIR_ADJ, l.CJFEE, l.RLEASAMT, c.CUSEDAMT,
+            l.NOACCT AS NOACCT_SRC,
+            (COALESCE(l.PAIDIND, '') NOT IN ('P', 'C')) AS PNOTPC
+        FROM loan_raw_current l
+        LEFT JOIN lncomm c
+               ON l.ACCTNO = c.ACCTNO AND l.COMMNO IS NOT DISTINCT FROM c.COMMNO
+        WHERE COALESCE(l.PAIDIND, '') NOT IN ('P', 'C') OR l.EIR_ADJ IS NOT NULL
+    ),
+    kept AS (
+        SELECT * FROM base
+        WHERE (ORIBAL IS NULL OR ROUND(ORIBAL, 2) <> 0)                  -- IF ORIBAL=-.00 / BALX IN (0,-0) THEN DELETE
+          AND (SUBSTR(PRODCD, 1, 2) = '34' OR PRODCD = '54120')          -- IF SUBSTR(PRODCD,1,2)='34' OR PRODCD='54120';
+    ),
+    step1 AS (
+        SELECT *,
+            CASE WHEN ACCTYPE = 'LN' THEN
+                CASE WHEN (COALESCE(RLEASAMT, -1e300) <> 0 AND PNOTPC AND ORIBAL > 0
+                           AND COALESCE(CJFEE, -1e300) <> COALESCE(ORIBAL, -1e300))
+                       OR (COALESCE(RLEASAMT, -1e300) = 0 AND PNOTPC AND ORIBAL > 0
+                           AND PRODUCT BETWEEN 600 AND 699)
+                       OR (COALESCE(RLEASAMT, -1e300) = 0 AND PNOTPC AND ORIBAL > 0
+                           AND COALESCE(COMMNO, -1e300) > 0 AND COALESCE(CUSEDAMT, -1e300) > 0)
+                     THEN NOACCT_SRC ELSE 0 END
+                 ELSE NOACCT_SRC END AS N1
+        FROM kept
+    )
     SELECT
-        l.ACCTNO, l.NOTENO, l.FISSPURP, l.PRODUCT, l.NOTETERM, l.EARNTERM,
-        l.BALANCE AS ORIBAL,
-        l.BAL_AFT_EIR AS BALANCE,
-        l.PAIDIND, l.APPRDATE, l.APPRLIM2, l.PRODCD, l.CUSTCD, l.AMTIND,
-        l.SECTORCD, l.ACCTYPE, l.BRANCH, l.DNBFISME, l.COMMNO,
-        l.EIR_ADJ, l.CJFEE, l.RLEASAMT,
-        c.CUSEDAMT
-    FROM loan_raw_current l
-    LEFT JOIN lncomm c ON l.ACCTNO = c.ACCTNO AND l.COMMNO = c.COMMNO
-    WHERE l.PAIDIND NOT IN ('P', 'C') OR l.EIR_ADJ IS NOT NULL
+        ACCTNO, NOTENO, FISSPURP, PRODUCT, NOTETERM, EARNTERM, ORIBAL, BALANCE,
+        PAIDIND, APPRDATE, APPRLIM2, PRODCD, CUSTCD, AMTIND, SECTORCD, ACCTYPE,
+        BRANCH, DNBFISME, COMMNO, EIR_ADJ, CJFEE, RLEASAMT, CUSEDAMT,
+        CASE WHEN PNOTPC AND (N1 IS NULL OR N1 <> 0)
+                  AND ORIBAL IS NOT NULL AND ROUND(ORIBAL, 2) <> 0
+             THEN 1 ELSE N1 END AS NOACCT,
+        COALESCE((ACCTNO BETWEEN 2850000000 AND 2859999999 AND NOTENO BETWEEN 40000 AND 49999)
+                 OR PRODUCT = 444, FALSE) AS IS_ALMBT
+    FROM step1
 """).pl()
 
 con.close()
 
-# After executing the query that creates alm_base_pd:
-print("  DEBUG: Rows in alm_base_pd after WHERE filter:", len(alm_base_pd))
+# PROC SORT DATA=LOAN; BY ACCTNO COMMNO;  (stable; ties by NOTENO)
+alm_base = alm_base.with_columns(pl.col("NOACCT").cast(pl.Int64)).sort(
+    ["ACCTNO", "COMMNO", "NOTENO"], maintain_order=True)
+alm_split   = alm_base.filter(~pl.col("IS_ALMBT")).drop("IS_ALMBT")
+almbt_split = alm_base.filter(pl.col("IS_ALMBT")).drop("IS_ALMBT")
 
-# def derive_noacct(row: dict) -> Optional[int]:
-#     """
-#     Replicates the NOACCT derivation block.
-#     Returns None to signal the record must be dropped.
-#     """
-#     oribal = row.get("ORIBAL")
-#     if oribal is None:
-#         return 0
-#     balx = round(oribal, 2)
-#     if oribal == -0.00 or balx in (0.00, -0.00):
-#         return None
-
-#     noacct = row.get("NOACCT", 0)
-#     if row.get("ACCTYPE") == "LN":
-#         rleasamt = row.get("RLEASAMT") or 0.0
-#         cjfee = row.get("CJFEE")
-#         product = row.get("PRODUCT") or 0
-#         commno = row.get("COMMNO") or 0
-#         cusedamt = row.get("CUSEDAMT") or 0
-#         paidind_not_pc = row.get("PAIDIND") not in ("P", "C")
-#         cond1 = rleasamt != 0.0 and paidind_not_pc and oribal > 0 and cjfee != oribal
-#         cond2 = rleasamt == 0.0 and paidind_not_pc and oribal > 0 and 600 <= product <= 699
-#         cond3 = rleasamt == 0.0 and paidind_not_pc and oribal > 0 and commno > 0 and cusedamt > 0
-#         if not (cond1 or cond2 or cond3):
-#             noacct = 0
-
-#     if row.get("PAIDIND") not in ("P", "C") and noacct != 0 and round(oribal, 2) not in (0.00, -0.00):
-#         noacct = 1
-#     return noacct
-
-def derive_noacct(row: dict) -> Optional[int]:
-    oribal = row.get("ORIBAL")
-    if oribal is None:
-        return None
-    balx = round(oribal, 2)
-    if oribal == -0.00 or balx in (0.00, -0.00):
-        return None
-
-    # start as missing (None)
-    noacct = None
-
-    if row.get("ACCTYPE") == "LN":
-        rleasamt = row.get("RLEASAMT") or 0.0
-        cjfee = row.get("CJFEE")
-        product = row.get("PRODUCT") or 0
-        commno = row.get("COMMNO") or 0
-        cusedamt = row.get("CUSEDAMT") or 0
-        paidind_not_pc = row.get("PAIDIND") not in ("P", "C")
-        cond1 = rleasamt != 0.0 and paidind_not_pc and oribal > 0 and cjfee != oribal
-        cond2 = rleasamt == 0.0 and paidind_not_pc and oribal > 0 and 600 <= product <= 699
-        cond3 = rleasamt == 0.0 and paidind_not_pc and oribal > 0 and commno > 0 and cusedamt > 0
-        if not (cond1 or cond2 or cond3):
-            noacct = 0   # explicitly set to 0 only if conditions fail
-        # else leave as None -> will become 1 later if final condition passes
-
-    # Final check: only if noacct is not 0 (i.e., None or 1) and other conditions
-    if row.get("PAIDIND") not in ("P", "C") and noacct != 0 and round(oribal, 2) not in (0.00, -0.00):
-        noacct = 1
-    return noacct
-
-# Compute NOACCT using map_elements (no manual list construction)
-alm_base_pd = alm_base_pd.with_columns(
-    pl.struct(alm_base_pd.columns).map_elements(derive_noacct, return_dtype=pl.Int64).alias("NOACCT")
-)
-# Drop rows where NOACCT is None
-alm_almbt_pd = alm_base_pd.filter(pl.col("NOACCT").is_not_null())
-
-_is_almbt = (
-    (pl.col("ACCTNO") >= 2850000000) & (pl.col("ACCTNO") <= 2859999999) &
-    (pl.col("NOTENO") >= 40000) & (pl.col("NOTENO") <= 49999)
-) | (pl.col("PRODUCT") == 444)
-
-almbt_split = alm_almbt_pd.filter(_is_almbt)
-alm_split   = alm_almbt_pd.filter(~_is_almbt)
-
-# ----------------------------------------------------------------------
 # DATA ALM; SET ALM; BY ACCTNO COMMNO;
 #   IF FIRST.ACCTNO OR FIRST.COMMNO THEN UNQ=0;
 #   IF PRODCD IN ('34170','34190','34690') THEN DO; UNQ+NOACCT; IF UNQ>1 THEN NOACCT=0; END;
-# ----------------------------------------------------------------------
-alm_split = alm_split.sort(["ACCTNO", "COMMNO"])
-_unq_rows = []
-_prev_acct, _prev_comm, _unq = None, None, 0
+_in_unq = pl.col("PRODCD").is_in(["34170", "34190", "34690"]).fill_null(False)
+alm_split = (
+    alm_split
+    .with_columns(
+        pl.when(_in_unq).then(pl.col("NOACCT").fill_null(0)).otherwise(0)
+          .cum_sum().over(["ACCTNO", "COMMNO"]).alias("_UNQ"))
+    .with_columns(
+        pl.when(_in_unq & (pl.col("_UNQ") > 1)).then(0).otherwise(pl.col("NOACCT")).alias("NOACCT"))
+    .drop("_UNQ")
+)
 
-for r in alm_split.iter_rows(named=True):
-    r = dict(r)
-    if r["ACCTNO"] != _prev_acct or r["COMMNO"] != _prev_comm:
-        _unq = 0
-    if r["PRODCD"] in ("34170", "34190", "34690"):
-        _unq += (r["NOACCT"] or 0)
-        if _unq > 1:
-            r["NOACCT"] = 0
-    _prev_acct, _prev_comm = r["ACCTNO"], r["COMMNO"]
-    _unq_rows.append(r)
-
-if _unq_rows:
-    import pandas as pd
-    alm_split = pl.DataFrame(pd.DataFrame(_unq_rows))
-    alm_split = alm_split.with_columns(pl.col("NOACCT").cast(pl.Int64))
-else:
-    alm_split = alm_split
-
-# ----------------------------------------------------------------------
 # DATA ALMBT; SET ALMBT; BY ACCTNO; IF FIRST.ACCTNO THEN NOACCT=1; ELSE NOACCT=0;
-# ----------------------------------------------------------------------
-almbt_split = almbt_split.sort(["ACCTNO"])
-_almbt_rows = []
-_prev_acct = None
-for r in almbt_split.iter_rows(named=True):
-    r = dict(r)
-    r["NOACCT"] = 1 if r["ACCTNO"] != _prev_acct else 0
-    _prev_acct = r["ACCTNO"]
-    _almbt_rows.append(r)
+almbt_split = almbt_split.with_columns(
+    pl.col("ACCTNO").is_first_distinct().cast(pl.Int64).alias("NOACCT"))
 
-if _almbt_rows:
-    import pandas as pd
-    almbt_split = pl.DataFrame(pd.DataFrame(_almbt_rows))
-    almbt_split = almbt_split.with_columns(pl.col("NOACCT").cast(pl.Int64))
-else:
-    almbt_split = almbt_split
-
-alm = pl.concat([alm_split, almbt_split], how="diagonal")
-del alm_base_pd, alm_almbt_pd, _unq_rows, _almbt_rows
+alm = pl.concat([alm_split, almbt_split])
+del alm_base, alm_split, almbt_split
 gc.collect()
 print(f"  ALM (combined) rows: {len(alm):,}")
 
 # ============================================================================
 # STEP 9: DISPAY filter/keep for the ALM merge
-#   PROC SORT DATA=DISPAY(KEEP=... ) BY ACCTNO NOTENO CUSTCD FISSPURP SECTORCD;
-#   WHERE SUBSTR(PRODCD,1,2)='34' OR PRODCD='54120' OR PRODUCT IN (698,699,983);
 # ============================================================================
 print("\nStep 9: Filtering DISPAY(final) for ALM merge...")
 
+_prodcd_s = pl.col("PRODCD").cast(pl.Utf8)
 dispay_for_alm = dispay_final.filter(
-    (pl.col("PRODCD").cast(pl.Utf8).str.slice(0, 2) == "34")
-    | (pl.col("PRODCD").cast(pl.Utf8) == "54120")
-    | (pl.col("PRODUCT").is_in([698, 699, 983]))
+    (_prodcd_s.str.slice(0, 2) == "34").fill_null(False)
+    | (_prodcd_s == "54120").fill_null(False)
+    | pl.col("PRODUCT").cast(pl.Float64, strict=False).is_in([698.0, 699.0, 983.0]).fill_null(False)
 )
-
-print("  DEBUG: ACCTYPE distribution in dispay_final:")
-print(dispay_final.group_by("ACCTYPE").len())
-print("  DEBUG: ACCTYPE distribution in dispay_for_alm:")
-print(dispay_for_alm.group_by("ACCTYPE").len())
-
 print(f"  DISPAY(for ALM) rows: {len(dispay_for_alm):,}")
 
 # ============================================================================
-# STEP 10: ALM final merge + OD net-of-prior-week adjustment
-#   DATA ALM; MERGE ALM(IN=B) DISPAY(IN=A); BY ACCTNO NOTENO;
-#     REPAID_ORI=REPAID; DISBURSE_ORI=DISBURSE;
-#     IF ACCTYPE='OD' THEN DO;
-#        REPAID  =ROUND(SUM(REPAID,  -1*PREREPAID),  0.01);
-#        DISBURSE=ROUND(SUM(DISBURSE,-1*PREDISBURSE),0.01);
-#     END;
-#     IF REPAID>0 THEN REPAYNO=1;  IF DISBURSE>0 THEN DISBNO=1;
-#     IF REPAID<0 THEN REPAID=0;   IF DISBURSE<0 THEN DISBURSE=0;
+# STEP 10: DATA ALM; MERGE ALM(IN=B) DISPAY(IN=A); BY ACCTNO NOTENO;  (full outer merge)
+# Assumes one row per ACCTNO/NOTENO on each side, as the SAS merge does.
 # ============================================================================
 print("\nStep 10: Final ALM merge with DISPAY + OD adjustment...")
 
+_alm_cols = [c for c in alm.columns if c not in ("ACCTNO", "NOTENO")]
+_dsp_cols = [c for c in dispay_for_alm.columns if c not in ("ACCTNO", "NOTENO")]
+_sel = [
+    "COALESCE(m.ACCTNO, d.ACCTNO) AS ACCTNO",
+    "CASE WHEN m.ACCTNO IS NOT NULL THEN m.NOTENO ELSE d.NOTENO END AS NOTENO",
+]
+for c in _alm_cols:
+    if c in _dsp_cols:      # common variable: DISPAY (later dataset) overwrites when it has the row
+        _sel.append(f"CASE WHEN d.ACCTNO IS NOT NULL THEN d.{c} ELSE m.{c} END AS {c}")
+    else:
+        _sel.append(f"m.{c} AS {c}")
+_sel += [f"d.{c} AS {c}" for c in _dsp_cols if c not in _alm_cols]
+
 con = duckdb.connect(database=":memory:")
-con.register("alm", alm.to_pandas())
-con.register("dispay_for_alm", dispay_for_alm.to_pandas())
-
-alm2 = con.execute("""
-    SELECT
-        b.*,
-        a.DISBURSE AS DISBURSE_ORI_SRC, a.REPAID AS REPAID_ORI_SRC,
-        a.PREDISBURSE, a.PREREPAID
-    FROM dispay_for_alm a
-    INNER JOIN alm b ON a.ACCTNO = b.ACCTNO AND a.NOTENO = b.NOTENO
+con.register("alm", alm.to_arrow())
+con.register("dispay_for_alm", dispay_for_alm.to_arrow())
+alm2 = con.execute(f"""
+    SELECT {', '.join(_sel)}
+    FROM alm m
+    FULL OUTER JOIN dispay_for_alm d
+      ON m.ACCTNO = d.ACCTNO AND m.NOTENO IS NOT DISTINCT FROM d.NOTENO
 """).pl()
-
 con.close()
 
-alm2 = alm2.with_columns([
-    pl.col("DISBURSE_ORI_SRC").alias("DISBURSE_ORI"),
-    pl.col("REPAID_ORI_SRC").alias("REPAID_ORI"),
-    pl.col("DISBURSE_ORI_SRC").alias("DISBURSE"),
-    pl.col("REPAID_ORI_SRC").alias("REPAID"),
-])
+alm2 = alm2.with_columns(
+    pl.col("DISBURSE").alias("DISBURSE_ORI"),
+    pl.col("REPAID").alias("REPAID_ORI"),
+)
 
-print("  DEBUG: ACCTYPE distribution in alm2 after merge:")
-print(alm2.group_by("ACCTYPE").len())
 
-_od_mask = pl.col("ACCTYPE") == "OD"
-alm2 = alm2.with_columns([
-    pl.when(_od_mask)
-      .then(((pl.col("REPAID") - pl.col("PREREPAID").fill_null(0.0)) * 100).round(0) / 100)
-      .otherwise(pl.col("REPAID")).alias("REPAID"),
-    pl.when(_od_mask)
-      .then(((pl.col("DISBURSE") - pl.col("PREDISBURSE").fill_null(0.0)) * 100).round(0) / 100)
-      .otherwise(pl.col("DISBURSE")).alias("DISBURSE"),
-])
-alm2 = alm2.with_columns([
+def _sas_sum_minus(a: str, b: str) -> pl.Expr:
+    """ROUND(SUM(a, -1*b), 0.01): missing only when both are missing."""
+    return (
+        pl.when(pl.col(a).is_null() & pl.col(b).is_null()).then(None)
+          .otherwise((pl.col(a).fill_null(0.0) - pl.col(b).fill_null(0.0)) * 100)
+    ).round(0) / 100
+
+
+_od = pl.col("ACCTYPE") == "OD"
+alm2 = alm2.with_columns(
+    pl.when(_od).then(_sas_sum_minus("REPAID", "PREREPAID")).otherwise(pl.col("REPAID")).alias("REPAID"),
+    pl.when(_od).then(_sas_sum_minus("DISBURSE", "PREDISBURSE")).otherwise(pl.col("DISBURSE")).alias("DISBURSE"),
+)
+alm2 = alm2.with_columns(
     pl.when(pl.col("REPAID") > 0).then(1).otherwise(None).alias("REPAYNO"),
     pl.when(pl.col("DISBURSE") > 0).then(1).otherwise(None).alias("DISBNO"),
-])
-alm2 = alm2.with_columns([
-    pl.when(pl.col("REPAID") < 0).then(0.0).otherwise(pl.col("REPAID")).alias("REPAID"),
-    pl.when(pl.col("DISBURSE") < 0).then(0.0).otherwise(pl.col("DISBURSE")).alias("DISBURSE"),
-])
+)
+# SAS: missing < 0 is TRUE, so missing becomes 0 here
+alm2 = alm2.with_columns(
+    pl.when(pl.col("REPAID").is_null() | (pl.col("REPAID") < 0)).then(0.0).otherwise(pl.col("REPAID")).alias("REPAID"),
+    pl.when(pl.col("DISBURSE").is_null() | (pl.col("DISBURSE") < 0)).then(0.0).otherwise(pl.col("DISBURSE")).alias("DISBURSE"),
+)
 del alm, dispay_for_alm
 gc.collect()
 print(f"  ALM (final, post-DISPAY) rows: {len(alm2):,}")
@@ -859,26 +951,6 @@ alm2 = alm2.with_columns([
     pl.col("SECTORCD").map_elements(format_fissgroup, return_dtype=pl.Utf8).alias("SECTGROUP"),
 ])
 
-# --- DEBUG: Inspect OD accounts and PRODESC assignment ---
-print("\n  DEBUG: Checking OD accounts classification...")
-od_rows = alm2.filter(pl.col("ACCTYPE") == "OD")
-print(f"  Number of OD rows: {od_rows.height}")
-if od_rows.height > 0:
-    print("  Sample OD rows (raw values):")
-    print(od_rows.select(["ACCTNO", "PRODCD", "PRODUCT", "ACCTYPE", "PRODESC"]).head(10))
-    print("  PRODESC distribution among OD rows:")
-    print(od_rows.group_by("PRODESC").len())
-    print("  PRODCD values in OD rows:")
-    print(od_rows.group_by("PRODCD").len())
-    print("  PRODUCT values in OD rows:")
-    print(od_rows.group_by("PRODUCT").len())
-else:
-    print("  No OD accounts found in alm2!")
-
-# Also check NOACCT distribution
-print("\n  DEBUG: NOACCT distribution in alm2:")
-print(alm2.group_by("NOACCT").len())
-
 # ============================================================================
 # STEP 12: PROC SUMMARY DATA=ALM NWAY MISSING; CLASS PRODESC; -> ALMLOAN
 # ============================================================================
@@ -886,11 +958,8 @@ print("\nStep 12: Summarizing ALM by PRODESC...")
 
 
 def summarize(df: pl.DataFrame, class_cols: list[str], var_cols: list[str]) -> pl.DataFrame:
-    """PROC SUMMARY NWAY MISSING equivalent -- full-cross group_by/sum."""
-    return (
-        df.group_by(class_cols, maintain_order=True)
-          .agg([pl.col(c).sum().alias(c) for c in var_cols])
-    )
+    """PROC SUMMARY NWAY MISSING equivalent -- missing (not 0) when all values are missing."""
+    return df.group_by(class_cols, maintain_order=True).agg([_ssum(c) for c in var_cols])
 
 
 VAR_COLS = ["DISBURSE", "REPAID", "BALANCE", "DISBNO", "REPAYNO", "NOACCT"]
@@ -911,146 +980,148 @@ BT_COLS = [
     "SECTORCD", "DNBFISME", "APPRLIMT", "DISBURSE", "REPAID", "BALANCE",
     "FISSPURP", "APPRLIM2", "PRODCD", "AMTIND",
 ]
+_BT_KEYS1   = ["ACCTNO", "CUSTCD", "RETAILID", "SECTORCD", "DNBFISME"]
+_BT_KEYS2   = ["ACCTNO", "CUSTCD", "RETAILID", "SECTORCD"]
+_ALMBT_KEYS = ["ACCTNO", "TRANSREF", "CUSTCD", "FISSPURP", "SECTORCD"]
 
 con = duckdb.connect(database=":memory:")
 
 # PROC SORT DATA=BTBNM.IBTRAD&REPTMON&NOWK OUT=BTRAD; WHERE DIRCTIND='D' AND CUSTCD NE ' ';
 btrad = con.execute(f"""
-    SELECT {', '.join(c for c in BT_COLS if c != 'TRANSREF')}, TRANSREF
+    SELECT {', '.join(BT_COLS)}
     FROM read_parquet('{BTBNM_CUR_PQ}')
     WHERE DIRCTIND = 'D' AND TRIM(CUSTCD) != ''
 """).pl()
 
-# PROC SUMMARY NWAY; CLASS ACCTNO CUSTCD RETAILID SECTORCD DNBFISME; VAR DISBURSE REPAID; -> BTRAD1
-btrad1 = summarize(btrad.to_pandas(), ["ACCTNO", "CUSTCD", "RETAILID", "SECTORCD", "DNBFISME"],
-                   ["DISBURSE", "REPAID"]) if False else \
-    (pl.from_pandas(btrad.to_pandas())
-       .group_by(["ACCTNO", "CUSTCD", "RETAILID", "SECTORCD", "DNBFISME"], maintain_order=True)
-       .agg([pl.col("DISBURSE").sum(), pl.col("REPAID").sum()]))
+# PROC SUMMARY NWAY (no MISSING); CLASS ACCTNO CUSTCD RETAILID SECTORCD DNBFISME; VAR DISBURSE REPAID; -> BTRAD1
+btrad1 = (btrad.filter(_present(btrad, _BT_KEYS1))
+               .group_by(_BT_KEYS1)
+               .agg([_ssum("DISBURSE"), _ssum("REPAID")])
+               .sort(_BT_KEYS1))
 
-# PROC SUMMARY NWAY; WHERE APPRLIMT>0; CLASS ACCTNO CUSTCD RETAILID SECTORCD; VAR BALANCE; -> BTRAD (reused name)
-btrad_bal = (
-    btrad.filter(pl.col("APPRLIMT") > 0)
-         .group_by(["ACCTNO", "CUSTCD", "RETAILID", "SECTORCD"], maintain_order=True)
-         .agg(pl.col("BALANCE").sum())
+# PROC SUMMARY NWAY (no MISSING); WHERE APPRLIMT>0; CLASS ACCTNO CUSTCD RETAILID SECTORCD; VAR BALANCE; -> BTRAD
+btrad_bal = (btrad.filter(pl.col("APPRLIMT") > 0)
+                  .filter(_present(btrad, _BT_KEYS2))
+                  .group_by(_BT_KEYS2)
+                  .agg(_ssum("BALANCE"))
+                  .sort(_BT_KEYS2))
+
+# %BTWKLY -- week 1: OBS=0 (structure only), taken from the current IBTRAD layout
+_prv_src      = BTBNM_PRV_PQ if NOWK != '1' else BTBNM_CUR_PQ
+_prv_names    = set(pq.read_schema(_prv_src).names)
+_PRV_KEEP     = [c for c in ("ACCTNO", "CUSTCD", "RETAILID", "SECTORCD", "DNBFISME",
+                             "DISBURSE", "REPAID", "BALANCE", "NOACCT") if c in _prv_names]
+_prv_where    = "DIRCTIND = 'D' AND TRIM(CUSTCD) != ''" if NOWK != '1' else "FALSE"
+_prvalm_where = "SUBSTR(PRODCD, 1, 2) = '34'"           if NOWK != '1' else "FALSE"
+
+# PROC SORT DATA=PREVBTRAD; BY ACCTNO DESCENDING APPRLIMT;  (missing sorts last when descending)
+prevbtrad = (
+    con.execute(f"""
+        SELECT {', '.join(_PRV_KEEP)}, APPRLIMT
+        FROM read_parquet('{_prv_src}')
+        WHERE {_prv_where}
+    """).pl()
+    .sort(["ACCTNO", pl.col("APPRLIMT").is_null(), "APPRLIMT"],
+          descending=[False, False, True], maintain_order=True)
+    .drop("APPRLIMT")
 )
 
-# %BTWKLY macro
-if NOWK == '1':
-    prevbtrad = pl.DataFrame(
-        schema={"ACCTNO": pl.Int64, "CUSTCD": pl.Utf8, "RETAILID": pl.Utf8,
-                "SECTORCD": pl.Utf8, "DNBFISME": pl.Utf8}
-    )
-    prevalmbt = pl.DataFrame(
-        schema={"ACCTNO": pl.Int64, "TRANSREF": pl.Utf8,
-                "PREDISBURSE": pl.Float64, "PREREPAID": pl.Float64}
-    )
-else:
-    prevbtrad = con.execute(f"""
-        SELECT ACCTNO, CUSTCD, RETAILID, SECTORCD, DNBFISME
-        FROM read_parquet('{BTBNM_PRV_PQ}')
-        WHERE DIRCTIND = 'D' AND TRIM(CUSTCD) != ''
+# PROC SORT DATA=IBTRAD(prev) OUT=PREVALMBT (KEEP=ACCTNO TRANSREF DISBURSE REPAID RENAME=...) BY ACCTNO TRANSREF;
+prevalmbt = (
+    con.execute(f"""
+        SELECT ACCTNO, TRANSREF, DISBURSE AS PREDISBURSE, REPAID AS PREREPAID
+        FROM read_parquet('{_prv_src}')
+        WHERE {_prvalm_where}
     """).pl()
-    prevalmbt = con.execute(f"""
-        SELECT ACCTNO, TRANSREF,
-               DISBURSE AS PREDISBURSE, REPAID AS PREREPAID
-        FROM read_parquet('{BTBNM_PRV_PQ}')
-        WHERE SUBSTR(PRODCD, 1, 2) = '34'
-    """).pl()
+    .sort(["ACCTNO", "TRANSREF"], maintain_order=True)
+)
 
-# PROC SUMMARY NWAY; CLASS ACCTNO; VAR DISBURSE REPAID; OUTPUT SUM=PREDISBURSE PREREPAID; -> PREVBTRAD1
-prevbtrad1 = (
-    prevbtrad.join(btrad.select(["ACCTNO", "DISBURSE", "REPAID"]), on="ACCTNO", how="left")
-             .group_by("ACCTNO", maintain_order=True)
-             .agg([pl.col("DISBURSE").sum().alias("PREDISBURSE"),
-                   pl.col("REPAID").sum().alias("PREREPAID")])
-) if len(prevbtrad) else pl.DataFrame(schema={"ACCTNO": pl.Int64, "PREDISBURSE": pl.Float64, "PREREPAID": pl.Float64})
+# PROC SUMMARY DATA=PREVBTRAD ... OUTPUT OUT=PREVBTRAD1 SUM=PREDISBURSE PREREPAID;
+#   -> PREVBTRAD1 is never used afterwards in the SAS program (the merge below uses PREVBTRAD),
+#      so it is not computed here.
 
 # DATA BTRAD1; MERGE PREVBTRAD(IN=A) BTRAD1(IN=B); BY ACCTNO; IF B;
-btrad1 = btrad1.join(prevbtrad1, on="ACCTNO", how="left")
+btrad1 = (sas_merge(prevbtrad, btrad1, ["ACCTNO"])
+          .filter(pl.col("__B") == 1).drop(["__A", "__B"])
+          .sort(_BT_KEYS2, maintain_order=True))                 # PROC SORT DATA=BTRAD1; BY ACCTNO CUSTCD RETAILID SECTORCD;
 
-# DATA OVC(KEEP=ACCTNO RETAILID) MAST(...); MERGE BTRAD(bal) BTRAD1; BY ACCTNO CUSTCD RETAILID SECTORCD; IF B;
-mast_base = btrad_bal.join(
-    btrad1, on=["ACCTNO", "CUSTCD", "RETAILID", "SECTORCD"], how="right"
+# DATA OVC(KEEP=ACCTNO RETAILID) MAST(...); MERGE BTRAD(IN=A) BTRAD1(IN=B); BY ...; IF B;
+#   PREDISBURSE / PREREPAID do not exist at this point in SAS (uninitialised -> missing),
+#   so DISBURSE / REPAID are only rounded.
+mast_base = sas_merge(btrad_bal, btrad1, _BT_KEYS2).filter(pl.col("__B") == 1)
+if "NOACCT" not in mast_base.columns:
+    mast_base = mast_base.with_columns(pl.lit(None, dtype=pl.Int64).alias("NOACCT"))
+mast_base = mast_base.with_columns(
+    pl.col("DISBURSE").round(2).alias("DISBURSE"),
+    pl.col("REPAID").round(2).alias("REPAID"),
 )
-mast_base = mast_base.with_columns([
-    ((pl.col("DISBURSE").fill_null(0.0) - pl.col("PREDISBURSE").fill_null(0.0)) * 100).round(0).__truediv__(100).alias("DISBURSE"),
-    ((pl.col("REPAID").fill_null(0.0) - pl.col("PREREPAID").fill_null(0.0)) * 100).round(0).__truediv__(100).alias("REPAID"),
-])
-mast_base = mast_base.with_columns([
+mast_base = mast_base.with_columns(
     pl.when(pl.col("DISBURSE") > 0).then(1).otherwise(None).alias("DISBNO"),
     pl.when(pl.col("REPAID") > 0).then(1).otherwise(None).alias("REPAYNO"),
-])
-_has_a = pl.col("BALANCE").is_not_null()
+)
 mast_base = mast_base.with_columns(
-    pl.when(_has_a & (pl.col("BALANCE").round(2) != 0) & (pl.col("NOACCT").fill_null(1) != 0))
+    pl.when((pl.col("__A") == 1)
+            & pl.col("BALANCE").is_not_null() & (pl.col("BALANCE").round(2) != 0)
+            & (pl.col("NOACCT").is_null() | (pl.col("NOACCT") != 0)))
       .then(1).otherwise(pl.col("NOACCT")).alias("NOACCT")
-    if "NOACCT" in mast_base.columns else pl.lit(1).alias("NOACCT")
 )
 
-ovc  = mast_base.select(["ACCTNO", "RETAILID"]).unique()
-mast = mast_base.select(["ACCTNO", "CUSTCD", "BALANCE", "RETAILID", "DISBNO", "REPAYNO", "NOACCT",
-                         "SECTORCD", "DNBFISME"])
+ovc  = mast_base.select(["ACCTNO", "RETAILID"]).sort("ACCTNO", maintain_order=True)   # PROC SORT DATA=OVC; BY ACCTNO;
+mast = mast_base.select(["ACCTNO", "CUSTCD", "BALANCE", "RETAILID", "DISBNO", "REPAYNO",
+                         "NOACCT", "SECTORCD", "DNBFISME"])
 
-# PROC SORT DATA=BTBNM.IBTRAD&REPTMON&NOWK OUT=ALMBT(KEEP=...) BY ACCTNO SUBACCT TRANSREF CUSTCD FISSPURP SECTORCD;
-#   WHERE SUBSTR(PRODCD,1,2)='34';
+# PROC SORT DATA=IBTRAD OUT=ALMBT(KEEP=...) BY ACCTNO SUBACCT TRANSREF CUSTCD FISSPURP SECTORCD; WHERE SUBSTR(PRODCD,1,2)='34';
 almbt_raw = con.execute(f"""
     SELECT ACCTNO, SUBACCT, FISSPURP, BALANCE, APPRLIM2,
            PRODCD, CUSTCD, AMTIND, TRANSREF, SECTORCD, DISBURSE, REPAID, DNBFISME
     FROM read_parquet('{BTBNM_CUR_PQ}')
     WHERE SUBSTR(PRODCD, 1, 2) = '34'
-""").pl()
+""").pl().sort(["ACCTNO", "SUBACCT", "TRANSREF", "CUSTCD", "FISSPURP", "SECTORCD"], maintain_order=True)
 
 # DATA ALMBT; MERGE OVC ALMBT(IN=A); BY ACCTNO; IF A;
-almbt = almbt_raw.join(ovc, on="ACCTNO", how="left")
+almbt = (sas_merge(ovc, almbt_raw, ["ACCTNO"])
+         .filter(pl.col("__B") == 1).drop(["__A", "__B"]))
 
 # PROC SUMMARY NWAY MISSING; CLASS ACCTNO TRANSREF CUSTCD FISSPURP SECTORCD; VAR BALANCE; -> ALMBTX
-almbtx = (
-    almbt.group_by(["ACCTNO", "TRANSREF", "CUSTCD", "FISSPURP", "SECTORCD"], maintain_order=True)
-         .agg(pl.col("BALANCE").sum())
-)
+almbtx = almbt.group_by(_ALMBT_KEYS).agg(_ssum("BALANCE"))
 
-# PROC SORT DATA=ALMBT NODUPKEYS BY ACCTNO TRANSREF CUSTCD FISSPURP SECTORCD;
-almbt = almbt.sort(["ACCTNO", "TRANSREF", "CUSTCD", "FISSPURP", "SECTORCD"]).unique(
-    subset=["ACCTNO", "TRANSREF", "CUSTCD", "FISSPURP", "SECTORCD"], keep="first"
-)
+# PROC SORT DATA=ALMBT NODUPKEYS; BY ACCTNO TRANSREF CUSTCD FISSPURP SECTORCD;  (keeps the first row of each key)
+almbt = (almbt.sort(_ALMBT_KEYS, maintain_order=True)
+              .unique(subset=_ALMBT_KEYS, keep="first", maintain_order=True))
 
-# DATA ALMBT; MERGE ALMBT ALMBTX; BY ACCTNO TRANSREF CUSTCD FISSPURP SECTORCD;
-almbt = almbt.drop("BALANCE").join(
-    almbtx, on=["ACCTNO", "TRANSREF", "CUSTCD", "FISSPURP", "SECTORCD"], how="left"
-)
+# DATA ALMBT; MERGE ALMBT ALMBTX; BY ...;
+almbt = pl_join(almbt.drop("BALANCE"), almbtx, on=_ALMBT_KEYS, how="left")
 
 # DATA ALMBT; MERGE PREVALMBT ALMBT(IN=A); IF A; BY ACCTNO TRANSREF;
-#   REPAID=ROUND(SUM(REPAID,-1*PREREPAID),0.01); DISBURSE=ROUND(SUM(DISBURSE,-1*PREDISBURSE),0.01);
-almbt = almbt.join(prevalmbt, on=["ACCTNO", "TRANSREF"], how="left")
-almbt = almbt.with_columns([
-    ((pl.col("REPAID").fill_null(0.0) - pl.col("PREREPAID").fill_null(0.0)) * 100).round(0).__truediv__(100).alias("REPAID"),
-    ((pl.col("DISBURSE").fill_null(0.0) - pl.col("PREDISBURSE").fill_null(0.0)) * 100).round(0).__truediv__(100).alias("DISBURSE"),
-])
-almbt = almbt.with_columns([
+almbt = (sas_merge(prevalmbt, almbt, ["ACCTNO", "TRANSREF"])
+         .filter(pl.col("__B") == 1).drop(["__A", "__B"]))
+almbt = almbt.with_columns(
+    (((pl.col("REPAID").fill_null(0.0) - pl.col("PREREPAID").fill_null(0.0)) * 100).round(0) / 100).alias("REPAID"),
+    (((pl.col("DISBURSE").fill_null(0.0) - pl.col("PREDISBURSE").fill_null(0.0)) * 100).round(0) / 100).alias("DISBURSE"),
+)
+almbt = almbt.with_columns(
     pl.when(pl.col("REPAID") < 0).then(0.0).otherwise(pl.col("REPAID")).alias("REPAID"),
     pl.when(pl.col("DISBURSE") < 0).then(0.0).otherwise(pl.col("DISBURSE")).alias("DISBURSE"),
-])
+)
 
-# DATA ALMBT; ... PRODESC = 'BILLS CORPORATE' if RETAILID='C' else 'BILLS RETAIL'; SECTTYPE/SECTGROUP recompute
-almbt = almbt.with_columns([
+# *** SUMMARY *** / *** NO OF A/C ***
+almbt = almbt.with_columns(
     pl.when(pl.col("RETAILID") == "C").then(pl.lit("BILLS CORPORATE")).otherwise(pl.lit("BILLS RETAIL")).alias("PRODESC"),
     pl.col("SECTORCD").map_elements(format_fisstype, return_dtype=pl.Utf8).alias("SECTTYPE"),
     pl.col("SECTORCD").map_elements(format_fissgroup, return_dtype=pl.Utf8).alias("SECTGROUP"),
-])
-
-mast = mast.with_columns([
+)
+mast = mast.with_columns(
     pl.when(pl.col("RETAILID") == "C").then(pl.lit("BILLS CORPORATE")).otherwise(pl.lit("BILLS RETAIL")).alias("PRODESC"),
     pl.col("SECTORCD").map_elements(format_fisstype, return_dtype=pl.Utf8).alias("SECTTYPE"),
     pl.col("SECTORCD").map_elements(format_fissgroup, return_dtype=pl.Utf8).alias("SECTGROUP"),
-])
+)
 
 con.close()
 gc.collect()
 
 almbtrd  = summarize(almbt, ["PRODESC"], ["DISBURSE", "REPAID", "BALANCE"])
 mastloan = summarize(mast, ["PRODESC"], ["DISBNO", "REPAYNO", "NOACCT"])
-almbtrd  = almbtrd.join(mastloan, on="PRODESC", how="full", coalesce=True)
+almbtrd  = pl_join(almbtrd, mastloan, on="PRODESC", how="full", coalesce=True)
 print(f"  ALMBTRD rows: {len(almbtrd):,}")
 
 # ============================================================================
@@ -1058,45 +1129,40 @@ print(f"  ALMBTRD rows: {len(almbtrd):,}")
 # ============================================================================
 print("\nStep 14: Building retail commercial (ALM2/ALMBTCR) breakdown...")
 
-
-def _alm2_prodesc(row: dict) -> tuple[str, str]:
-    prodesc = row["PRODESC"]
-    if prodesc == "OD RETAIL":
-        new_desc = "PURCHASE OF RESIDENTIAL PROPERTY" if row["FISSPURP"] in ODFISS else "TOTAL COMMERCIAL RETAILS"
-        return new_desc, "CASH LINE FACILITY"
-    if prodesc == "OTHERS RETAIL":
-        new_desc = "STAFF FINANCING" if row["PRODUCT"] in STFLN else "TOTAL COMMERCIAL RETAILS"
-        return new_desc, "FIXED FINANCING"
-    return prodesc, None
-
-
 alm2_src = alm2.filter(pl.col("PRODESC").is_in(["OD RETAIL", "OTHERS RETAIL"]))
 
-_rows = []
-for r in alm2_src.iter_rows(named=True):
-    r = dict(r)
-    new_desc, type_val = _alm2_prodesc(r)
-    r["PRODESC"] = new_desc
-    r["TYPE"] = type_val
-    _rows.append(r)
+# FISSPURP IN &ODFISS : numeric macro list, so '0311' compares as 311
+_is_odfiss = (pl.col("FISSPURP").cast(pl.Utf8).str.strip_chars()
+              .cast(pl.Float64, strict=False).cast(pl.Int64, strict=False).is_in(sorted(ODFISS)))
+_is_stfln  = (pl.col("PRODUCT").cast(pl.Float64, strict=False)
+              .cast(pl.Int64, strict=False).is_in(sorted(STFLN)))
 
-if _rows:
-    import pandas as pd
-    alm2_tbl = pl.DataFrame(pd.DataFrame(_rows))
-else:
-    alm2_tbl = alm2_src.clear()
+alm2_tbl = alm2_src.with_columns(
+    pl.when(pl.col("PRODESC") == "OD RETAIL")
+      .then(pl.when(_is_odfiss.fill_null(False))
+              .then(pl.lit("PURCHASE OF RESIDENTIAL PROPERTY"))
+              .otherwise(pl.lit("TOTAL COMMERCIAL RETAILS")))
+      .otherwise(pl.when(_is_stfln.fill_null(False))
+              .then(pl.lit("STAFF FINANCING"))
+              .otherwise(pl.lit("TOTAL COMMERCIAL RETAILS")))
+      .alias("_NEWDESC"),
+    pl.when(pl.col("PRODESC") == "OD RETAIL")
+      .then(pl.lit("CASH LINE FACILITY")).otherwise(pl.lit("FIXED FINANCING")).alias("TYPE"),
+    _code_pl(alm2_src, "CUSTCD").alias("CUSTCD"),
+).drop("PRODESC").rename({"_NEWDESC": "PRODESC"})
 
 almbtcr = almbtrd.filter(pl.col("PRODESC") == "BILLS RETAIL").with_columns([
     pl.lit("TOTAL COMMERCIAL RETAILS").alias("PRODESC"),
     pl.lit("BANK TRADE").alias("TYPE"),
 ])
 
-almloan2_raw = pl.concat([alm2_tbl.select(["PRODESC", "TYPE", "CUSTCD"] + VAR_COLS),
-                          almbtcr.select(["PRODESC", "TYPE"] + VAR_COLS).with_columns(pl.lit(None).cast(pl.Utf8).alias("CUSTCD"))],
-                         how="diagonal_relaxed")
+almloan2_raw = pl.concat(
+    [alm2_tbl.select(["PRODESC", "TYPE", "CUSTCD"] + VAR_COLS),
+     almbtcr.select(["PRODESC", "TYPE"] + VAR_COLS).with_columns(pl.lit(None).cast(pl.Utf8).alias("CUSTCD"))],
+    how="diagonal_relaxed")
 
 alm2crf_raw = almloan2_raw.filter(pl.col("PRODESC") == "TOTAL COMMERCIAL RETAILS").with_columns(
-    pl.when(pl.col("CUSTCD").cast(pl.Utf8).is_in(["77", "78", "95", "96"]))
+    pl.when(pl.col("CUSTCD").is_in(["77", "78", "95", "96"]))
       .then(pl.lit("COMMERCIAL RETAIL - IND"))
       .otherwise(pl.lit("COMMERCIAL RETAIL - NON IND"))
       .alias("PRODESC")
@@ -1106,103 +1172,46 @@ almloan2 = summarize(almloan2_raw, ["PRODESC"], VAR_COLS)
 alm2crf  = summarize(alm2crf_raw, ["PRODESC"], VAR_COLS)
 
 # ============================================================================
-# STEP 15: SME / DBE / DNBFI / FBE breakdowns  (ALM-based)
+# STEP 15: SME / DBE / DNBFI / FBE breakdowns
 # ============================================================================
 print("\nStep 15: Building SME/DBE/DNBFI/FBE breakdowns...")
 
-_SME_CODES = {"41", "42", "43", "44", "46", "47", "48", "49", "51", "52", "53", "54"}
-_FBE_CODES = {"87", "88", "89"}
-_DNBFI_VALS = {"1", "2", "3"}
-
-
-def _custcd_str(v) -> str:
-    return str(v).strip() if v is not None else ""
-
-
-alm_pd = alm2.to_pandas()
-alm_pd["_CUSTCD_S"] = alm_pd["CUSTCD"].astype(str).str.strip()
-alm_pd["_DNBFI_S"] = alm_pd["DNBFISME"].astype(str).str.strip()
-
-almsme_mask  = alm_pd["_CUSTCD_S"].isin(_SME_CODES | _FBE_CODES) | alm_pd["_DNBFI_S"].isin(_DNBFI_VALS)
-dbe_mask     = alm_pd["_CUSTCD_S"].isin(_SME_CODES)
-dnbfi_mask   = alm_pd["_DNBFI_S"].isin(_DNBFI_VALS)
-fbe_mask     = alm_pd["_CUSTCD_S"].isin(_FBE_CODES)
-
-almsme = pl.from_pandas(alm_pd[almsme_mask].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-dbe    = pl.from_pandas(alm_pd[dbe_mask].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-dnbfi  = pl.from_pandas(alm_pd[dnbfi_mask].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-fbe    = pl.from_pandas(alm_pd[fbe_mask].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-
+# ALM-based (SET ALM)
+almsme, dbe, dnbfi, fbe = _sme_splits(alm2)
 almsme_sum = summarize(almsme, ["PRODESC"], VAR_COLS)
-dbe_sum    = summarize(dbe, ["PRODESC"], VAR_COLS)
-dnbfi_sum  = summarize(dnbfi, ["PRODESC"], VAR_COLS)
-fbe_sum    = summarize(fbe, ["PRODESC"], VAR_COLS)
+dbe_sum    = summarize(dbe,    ["PRODESC"], VAR_COLS)
+dnbfi_sum  = summarize(dnbfi,  ["PRODESC"], VAR_COLS)
+fbe_sum    = summarize(fbe,    ["PRODESC"], VAR_COLS)
 
-# ALM2-based SME2/DBE2/DNBFI2/FBE2
-alm2_pd = alm2_tbl.to_pandas()
-alm2_pd["_CUSTCD_S"] = alm2_pd["CUSTCD"].astype(str).str.strip()
+# ALM2-based (SET ALM2) -- DNBFISME is carried in ALM2, so DNBFI2 is real
+almsme2, dbe2, dnbfi2, fbe2 = _sme_splits(alm2_tbl)
+dnbfi2_sum = summarize(dnbfi2, ["PRODESC"], VAR_COLS)
+fbe2_sum   = summarize(fbe2,   ["PRODESC"], VAR_COLS)
 
-almsme2_mask = alm2_pd["_CUSTCD_S"].isin(_SME_CODES | _FBE_CODES)
-dbe2_mask    = alm2_pd["_CUSTCD_S"].isin(_SME_CODES)
-fbe2_mask    = alm2_pd["_CUSTCD_S"].isin(_FBE_CODES)
-
-almsme2 = pl.from_pandas(alm2_pd[almsme2_mask].drop(columns=["_CUSTCD_S"]))
-dbe2    = pl.from_pandas(alm2_pd[dbe2_mask].drop(columns=["_CUSTCD_S"]))
-fbe2    = pl.from_pandas(alm2_pd[fbe2_mask].drop(columns=["_CUSTCD_S"]))
-# NOTE: DNBFI2 uses DNBFISME on ALM2, which is not carried in alm2_tbl's
-# selected column list (ALM2 KEEP omits DNBFISME); faithfully reproduced
-# as empty per the same column-availability constraint the original data
-# flow would hit if DNBFISME were absent downstream.
-dnbfi2 = almsme2.clear()
-
-almsme2_sum = summarize(almsme2, ["PRODESC"], VAR_COLS)
-dbe2_sum    = summarize(dbe2, ["PRODESC"], VAR_COLS)
-fbe2_sum    = summarize(fbe2, ["PRODESC"], VAR_COLS)
-dnbfi2_sum  = summarize(dnbfi2, ["PRODESC"], VAR_COLS) if len(dnbfi2) else pl.DataFrame(schema={"PRODESC": pl.Utf8, **{c: pl.Float64 for c in VAR_COLS}})
-
-# BT-side SME breakdowns (ALMSMEBT / MASTSME)
-almbt_pd = almbt.to_pandas()
-almbt_pd["_CUSTCD_S"] = almbt_pd["CUSTCD"].astype(str).str.strip()
-almbt_pd["_DNBFI_S"] = almbt_pd["DNBFISME"].astype(str).str.strip()
-almsmebt_mask = almbt_pd["_CUSTCD_S"].isin(_SME_CODES | _FBE_CODES) | almbt_pd["_DNBFI_S"].isin(_DNBFI_VALS)
-almsmebt = pl.from_pandas(almbt_pd[almsmebt_mask].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-
-mast_pd = mast.to_pandas()
-mast_pd["_CUSTCD_S"] = mast_pd["CUSTCD"].astype(str).str.strip()
-mast_pd["_DNBFI_S"] = mast_pd["DNBFISME"].astype(str).str.strip()
-mastsme_mask = mast_pd["_CUSTCD_S"].isin(_SME_CODES | _FBE_CODES) | mast_pd["_DNBFI_S"].isin(_DNBFI_VALS)
-mastsme = pl.from_pandas(mast_pd[mastsme_mask].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
+# BT side: DATA ALMSMEBT; SET ALMBT; IF SME... / DATA MASTSME; SET MAST; IF SME...
+almsmebt = _sme_splits(almbt)[0]
+mastsme  = _sme_splits(mast)[0]
 
 almsmebt_sum = summarize(almsmebt, ["PRODESC", "CUSTCD", "DNBFISME"], ["DISBURSE", "REPAID", "BALANCE"])
-mastsme_sum  = summarize(mastsme, ["PRODESC", "CUSTCD", "DNBFISME"], ["DISBNO", "REPAYNO", "NOACCT"])
-almsmebt_full = almsmebt_sum.join(mastsme_sum, on=["PRODESC", "CUSTCD", "DNBFISME"], how="full", coalesce=True)
+mastsme_sum  = summarize(mastsme,  ["PRODESC", "CUSTCD", "DNBFISME"], ["DISBNO", "REPAYNO", "NOACCT"])
 
-_almsmebt_pd = almsmebt_full.to_pandas()
-_almsmebt_pd["_CUSTCD_S"] = _almsmebt_pd["CUSTCD"].astype(str).str.strip()
-_almsmebt_pd["_DNBFI_S"] = _almsmebt_pd["DNBFISME"].astype(str).str.strip()
-dbebt   = pl.from_pandas(_almsmebt_pd[_almsmebt_pd["_CUSTCD_S"].isin(_SME_CODES)].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-dnbfibt = pl.from_pandas(_almsmebt_pd[_almsmebt_pd["_DNBFI_S"].isin(_DNBFI_VALS)].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
-fbebt   = pl.from_pandas(_almsmebt_pd[_almsmebt_pd["_CUSTCD_S"].isin(_FBE_CODES)].drop(columns=["_CUSTCD_S", "_DNBFI_S"]))
+# DATA ALMSMEBT DBEBT DNBFIBT FBEBT; MERGE ALMSMEBT MASTSME; BY PRODESC CUSTCD DNBFISME;
+almsmebt_full = pl_join(almsmebt_sum, mastsme_sum, on=["PRODESC", "CUSTCD", "DNBFISME"],
+                        how="full", coalesce=True)
+_, dbebt, dnbfibt, fbebt = _sme_splits(almsmebt_full)
 
-almbtrd2 = summarize(almsmebt_full, ["PRODESC"], VAR_COLS)
-dbebt_sum   = summarize(dbebt, ["PRODESC"], VAR_COLS)
+almbtrd2    = summarize(almsmebt_full, ["PRODESC"], VAR_COLS)
+dbebt_sum   = summarize(dbebt,   ["PRODESC"], VAR_COLS)
 dnbfibt_sum = summarize(dnbfibt, ["PRODESC"], VAR_COLS)
-fbebt_sum   = summarize(fbebt, ["PRODESC"], VAR_COLS)
+fbebt_sum   = summarize(fbebt,   ["PRODESC"], VAR_COLS)
 
-# ALMBTCR2 / DBEBT2  (from ALMSMEBT BILLS RETAIL rows)
-almbtcr2_src = almsmebt_full.filter(pl.col("PRODESC") == "BILLS RETAIL").with_columns(
-    pl.lit("TOTAL COMMERCIAL RETAILS").alias("PRODESC")
-)
-_almbtcr2_pd = almsmebt_full.to_pandas()
-_almbtcr2_pd["_CUSTCD_S"] = _almbtcr2_pd["CUSTCD"].astype(str).str.strip() if "CUSTCD" in _almbtcr2_pd.columns else ""
-dbebt2 = pl.from_pandas(
-    _almbtcr2_pd[(_almbtcr2_pd["PRODESC"] == "BILLS RETAIL") & (_almbtcr2_pd["_CUSTCD_S"].isin(_SME_CODES))]
-    .assign(PRODESC="TOTAL COMMERCIAL RETAILS")
-    .drop(columns=["_CUSTCD_S"])
-) if "CUSTCD" in _almbtcr2_pd.columns else almbtcr2_src.clear()
+# DATA ALMBTCR2 DBEBT2; SET ALMSMEBT; WHERE PRODESC='BILLS RETAIL'; ...
+almbtcr2 = almsmebt_full.filter(pl.col("PRODESC") == "BILLS RETAIL").with_columns(
+    pl.lit("TOTAL COMMERCIAL RETAILS").alias("PRODESC"))
+dbebt2 = _sme_splits(almbtcr2)[1]
 
-almloan2_sme = summarize(pl.concat([almsme2, almbtcr2_src], how="diagonal_relaxed"), ["PRODESC"], VAR_COLS)
-almloan3     = summarize(pl.concat([dbe2, dbebt2], how="diagonal_relaxed"), ["PRODESC"], VAR_COLS)
+almloan2_sme = summarize(pl.concat([almsme2, almbtcr2], how="diagonal_relaxed"), ["PRODESC"], VAR_COLS)
+almloan3     = summarize(pl.concat([dbe2, dbebt2],      how="diagonal_relaxed"), ["PRODESC"], VAR_COLS)
 
 print("  SME/DBE/DNBFI/FBE breakdowns complete.")
 
@@ -1224,30 +1233,29 @@ tabulate_facility = tabulate_facility.sort(
     pl.col("TYPE").map_elements(lambda x: {"BANK TRADE":1, "CASH LINE FACILITY":2, 
                                 "FIXED FINANCING":3}.get(x, 99), return_dtype=pl.Int64))
 
-mastsec = (
-    mast.group_by(["SECTGROUP", "SECTTYPE"], maintain_order=True)
-        .agg(pl.col("NOACCT").sum())
-)
-almbtsec_raw = (
-    almbt.group_by(["SECTGROUP", "SECTTYPE"], maintain_order=True)
-         .agg(pl.col("BALANCE").sum())
-)
-almbtsec = mastsec.join(almbtsec_raw, on=["SECTGROUP", "SECTTYPE"], how="left").with_columns(
-    pl.lit("TOTAL COMMERCIAL RETAILS").alias("PRODESC")
-)
+_SECT = ["SECTGROUP", "SECTTYPE"]
+
+mastsec = (mast.filter(_present(mast, _SECT))
+               .group_by(_SECT, maintain_order=True).agg(_ssum("NOACCT")))
+almbtsec_raw = (almbt.filter(_present(almbt, _SECT))
+                     .group_by(_SECT, maintain_order=True).agg(_ssum("BALANCE")))
+almbtsec = pl_join(mastsec, almbtsec_raw, on=_SECT, how="left").with_columns(
+    pl.lit("TOTAL COMMERCIAL RETAILS").alias("PRODESC"))
 
 almsec_src = pl.concat([
     alm2_tbl.select(["PRODESC", "SECTGROUP", "SECTTYPE", "BALANCE", "NOACCT"]),
     almbtsec.select(["PRODESC", "SECTGROUP", "SECTTYPE", "BALANCE", "NOACCT"]),
-], how="diagonal_relaxed").filter(
-    (pl.col("PRODESC") == "TOTAL COMMERCIAL RETAILS") &
-    (pl.col("BALANCE").is_not_null()) & (pl.col("BALANCE") != 0)
-)
+], how="diagonal_relaxed")
+almsec_src = almsec_src.filter(
+    (pl.col("PRODESC") == "TOTAL COMMERCIAL RETAILS")
+    & pl.col("BALANCE").is_not_null() & (pl.col("BALANCE") != 0)
+).filter(_present(almsec_src, _SECT))                    # TABULATE drops missing CLASS values
+
 tabulate_sector = (
-    almsec_src.group_by(["SECTGROUP", "SECTTYPE"], maintain_order=True)
+    almsec_src.group_by(_SECT, maintain_order=True)
               .agg([pl.col("BALANCE").sum(), pl.col("NOACCT").sum()])
+              .sort(_SECT)
 )
-tabulate_sector = tabulate_sector.sort(["SECTGROUP", "SECTTYPE"])
 
 # ============================================================================
 # REPORT FORMATTING  (replicates default SAS PROC PRINT / PROC TABULATE
@@ -1276,6 +1284,7 @@ NUM_SPECS = [
 _RUN_TS  = datetime.now()      # capture system time once per run
 _PAGE_NO = [0]                 # shared page counter
 
+
 def _fmt_plain(value, width: int, decimals: int) -> str:
     """SAS‑style: thousands separators, 2 decimals, missing -> '.'."""
     if value is None:
@@ -1290,6 +1299,7 @@ def _fmt_plain(value, width: int, decimals: int) -> str:
         s = f"{value:.{decimals}f}" if decimals else f"{int(round(value))}"
     return s.rjust(width)[:width]  # right‑align and truncate if needed
 
+
 def _banner_line1(title1: str) -> str:
     """TITLE1 (left) + timestamp + page number (right‑aligned)."""
     _PAGE_NO[0] += 1
@@ -1298,6 +1308,7 @@ def _banner_line1(title1: str) -> str:
     line = f"{title1:<96}{date_str:>29}{_PAGE_NO[0]:>4}"
     return line[:LRECL].ljust(LRECL)
 
+
 def _column_header_line() -> str:
     """Column headers: Obs (right‑aligned), PRODESC (left), then numeric headers."""
     line = f"{'Obs':<5}" + f"{'PRODESC':<{LABEL_W}}"
@@ -1305,12 +1316,14 @@ def _column_header_line() -> str:
         line += GAP + name.rjust(w)
     return line
 
+
 def _sum_separator_line() -> str:
     """Line of '=' under each numeric column (exact SAS PROC PRINT sum line)."""
     line = " " * (OBS_W + LABEL_W)  # blank under Obs and PRODESC
     for _, w, _ in NUM_SPECS:
         line += GAP + "=" * w
     return line
+
 
 def _page_header(title2: str, title3: str = DEFAULT_TITLE3) -> list[str]:
     """Three‑line header: title1+timestamp+page, title2, title3, then blank."""
@@ -1320,6 +1333,7 @@ def _page_header(title2: str, title3: str = DEFAULT_TITLE3) -> list[str]:
         title3,
         "",
     ]
+
 
 def emit_report(output_lines: list[str], rows: list[dict], title2: str,
                 title3: str = DEFAULT_TITLE3, label_col: str = "PRODESC") -> None:
@@ -1334,7 +1348,7 @@ def emit_report(output_lines: list[str], rows: list[dict], title2: str,
 
     output_lines.extend(header)
     lines_used = len(header)
-    totals = {c: 0.0 for c, _, _ in NUM_SPECS}
+    totals = {c: None for c, _, _ in NUM_SPECS}
     obs = 0
 
     for row in rows:
@@ -1351,7 +1365,7 @@ def emit_report(output_lines: list[str], rows: list[dict], title2: str,
         for c, w, d in NUM_SPECS:
             v = row.get(c)
             if v is not None:
-                totals[c] += v
+                totals[c] = (totals[c] or 0.0) + v
             line += GAP + _fmt_plain(v, w, d)
         output_lines.append(line)
         lines_used += 1
@@ -1376,6 +1390,7 @@ def _best_format(value, width: int = 12) -> str:
             return s.rjust(width)
     # Fallback: plain integer without commas
     return f"{int(round(value))}"[-width:].rjust(width)
+
 
 def emit_tabulate(output_lines: list[str], rows: list[dict], class_cols: list[str],
                    value_col: str, count_col: str, title2: str, box: str) -> None:
@@ -1495,22 +1510,47 @@ emit_tabulate(output_lines, tabulate_sector.to_dicts(), ["SECTGROUP", "SECTTYPE"
 # ============================================================================
 with open(OUTPUT_FILE, "w", encoding="latin1") as fh:
     for ln in output_lines:
-        fh.write(f"{ln:<{LRECL}}\n")
+        asa = "1" if ln.startswith(DEFAULT_TITLE1) else " "     # banner line = first line of a page
+        fh.write(f"{asa}{ln[:LRECL - 1]:<{LRECL - 1}}\n")        # 1 ASA byte + 132 data bytes = LRECL 133
 
 print(f"\n  Output written : {OUTPUT_FILE}")
 print(f"  Total lines    : {len(output_lines):,}")
 
 # ============================================================================
-# STEP 19: SFTP CONTROL STEP  (transport only -- not part of DATA-step logic)
-#   DATA _NULL_; FILE SFTPFL;
-#     PUT @1 'cd "/FD-BNM REPORTING/PIBB/BNM RPTG/BNM RPTG_SUB"'
-#       / 'put //SAP.PIBB.EIIBNW01.TEXT EIIBNM01_WK&NOWK..TXT';
-# This mirrors the SFTP control file content only; the actual //RUNSFTP
-# COZBATCH step is infrastructure/transport and is not implemented here.
+# STEP 19: SFTP TO DRR  (JCL step //RUNSFTP)
+#   cd "/FD-BNM REPORTING/PIBB/BNM RPTG/BNM RPTG_SUB"
+#   put //SAP.PIBB.EIIBNW01.TEXT EIIBNM01_WK&NOWK..TXT
 # ============================================================================
-with open(SFTP_CTL_FILE, "w", encoding="latin1") as fh:
-    fh.write('cd "/FD-BNM REPORTING/PIBB/BNM RPTG/BNM RPTG_SUB"\n')
-    fh.write(f"put //SAP.PIBB.EIIBNW01.TEXT EIIBNM01_WK{NOWK}.TXT\n")
+def sftp_upload_to_drr(local_path: Path, remote_name: str) -> None:
+    sftp_id, sftp_pw, host_ip, host_key = get_sftp_info(DRR_HOST_DESC)
 
-print(f"  SFTP control file written : {SFTP_CTL_FILE}")
+    ssh = paramiko.SSHClient()
+    # HOST_KEY format in the control file is not confirmed -- AutoAddPolicy used in the interim.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    sftp = ssh.open_sftp()
+    try:
+        try:
+            sftp.chdir(DRR_REMOTE_DIR)
+        except IOError:
+            sys.exit(f"Aborting: Remote DRR folder '{DRR_REMOTE_DIR}' not found")
+        print(f"  SFTP upload: {local_path.name} -> {DRR_REMOTE_DIR}/{remote_name}")
+        sftp.put(str(local_path), remote_name)
+    finally:
+        sftp.close()
+        ssh.close()
+    print("  DRR upload complete.")
+
+
+print("\nUploading report to DRR via SFTP...")
+sftp_upload_to_drr(OUTPUT_FILE, REMOTE_FILE)
+
+# ============================================================================
+# CLEAN-UP: drop all temporary Parquet files (all inputs are finished being used)
+# ============================================================================
+gc.collect()
+_TEMP_ROOT.cleanup()
+print("  Temporary Parquet files removed.")
 print("\nEIIBNW01 complete.")
