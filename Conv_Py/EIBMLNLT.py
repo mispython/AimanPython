@@ -14,6 +14,7 @@ import os
 import gc
 import math
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import date
@@ -36,6 +37,7 @@ BATCH_SOURCE   = "LN"   # SOURCE_SYSTEM_CD used for the report date
 
 # Production Path
 MNILN_DIR  = Path("/sas/ln/dwh/enrichment")
+STG_DIR    = Path("/sas/ln/dwh/staging")
 LOAN_DIR   = Path("/dwh/dwh_m/tempsource/ln")
 OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBMLNLT")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -156,6 +158,7 @@ def get_sftp_info(host_desc: str):
 REPTDATE = get_batch_date(BATCH_SOURCE)
 REPTMON  = REPTDATE.strftime("%m")
 REPTDAY  = REPTDATE.strftime("%d")
+REPTYY   = REPTDATE.strftime("%y")
 
 # NOWK: exact-day match exactly as the original SAS SELECT(DAY(REPTDATE)):
 #   WHEN (8) WK='1'; WHEN (15) WK='2'; WHEN (22) WK='3'; OTHERWISE WK='4'
@@ -175,7 +178,8 @@ RDATE = REPTDATE.strftime("%d/%m/%y")   # PUT(REPTDATE, DDMMYY8.)
 # One file each serves both banks; split by ENTITY_CD at read time.
 LOAN_FILE   = LOAN_DIR / f"loan{REPTMON}{NOWK}.sas7bdat"
 LNNOTE_FILE = MNILN_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"
-LNCOMM_FILE = MNILN_DIR / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"
+# LNCOMM_FILE = MNILN_DIR / f"enrh_ln_comm_d{REPTDAY}.sas7bdat"
+LNCOMM_FILE = STG_DIR / "stg_ln_comtfile.sas7bdat"   # SAS: STG.STG_LN_COMTFILE
 
 PBB_LNLISD_TXT  = OUTPUT_DIR / f"LOANLIST_TEXT_{REPTYY}{REPTMON}{REPTDAY}.txt"    # SAP.BANK.LOANLIST.TEXT (80 char)
 PBB_LNLIST_TXT  = OUTPUT_DIR / f"LOANLIST_RPS_{REPTYY}{REPTMON}{REPTDAY}.txt"     # SAP.BANK.LOANLIST.RPS  (136 char)
@@ -345,36 +349,37 @@ def _prepare_inputs(tmp_dir: Path) -> tuple:
 # DATA PREPARATION (shared logic for both PBB and PIBB)
 # =============================================================================
 
-def cache_inputs_to_parquet(loan_dir: Path, loan_prefix: str, lnnote_file: Path,
-                             lncomm_file: Path, cache_dir: Path, tag: str):
-    """
-    STAGE 1 — Resolve the latest LOAN file and convert all three SAS inputs
-    (LOAN / LNNOTE / LNCOMM) to Parquet, with freshness checks, before any
-    report data is built. No merging/sorting happens here.
-    Returns: wk, rdate, reptmon, reptyear, loan_cache, lnnote_cache, lncomm_cache
-    """
-    wk, rdate, reptmon, reptyear = get_report_vars()
+# def cache_inputs_to_parquet(loan_dir: Path, loan_prefix: str, lnnote_file: Path,
+#                              lncomm_file: Path, cache_dir: Path, tag: str):
+#     """
+#     STAGE 1 — Resolve the latest LOAN file and convert all three SAS inputs
+#     (LOAN / LNNOTE / LNCOMM) to Parquet, with freshness checks, before any
+#     report data is built. No merging/sorting happens here.
+#     Returns: wk, rdate, reptmon, reptyear, loan_cache, lnnote_cache, lncomm_cache
+#     """
+#     wk, rdate, reptmon, reptyear = get_report_vars()
 
-    print(f"\n[{tag}] Report date derived: {rdate} (REPTMON={reptmon}, NOWK={wk})")
+#     print(f"\n[{tag}] Report date derived: {rdate} (REPTMON={reptmon}, NOWK={wk})")
 
-    print(f"[{tag}] Resolving latest LOAN file (suffix format mmwyy)...")
-    loan_path = get_latest_file(loan_dir, prefix=loan_prefix)
-    print(f"  [{tag}] LOAN file selected: {loan_path.name}")
+#     print(f"[{tag}] Resolving latest LOAN file (suffix format mmwyy)...")
+#     loan_path = get_latest_file(loan_dir, prefix=loan_prefix)
+#     print(f"  [{tag}] LOAN file selected: {loan_path.name}")
 
-    loan_cache   = cache_dir / f"{loan_path.stem}.parquet"
-    lnnote_cache = cache_dir / "lnnote.parquet"
-    lncomm_cache = cache_dir / "lncomm.parquet"
+#     loan_cache   = cache_dir / f"{loan_path.stem}.parquet"
+#     lnnote_cache = cache_dir / "lnnote.parquet"
+#     lncomm_cache = cache_dir / "lncomm.parquet"
 
-    print(f"[{tag}] Caching SAS inputs to Parquet (if needed)...")
-    ensure_parquet_cache(loan_path, loan_cache, f"{tag}-LOAN")
-    ensure_parquet_cache(lnnote_file, lnnote_cache, f"{tag}-LNNOTE")
-    ensure_parquet_cache(lncomm_file, lncomm_cache, f"{tag}-LNCOMM")
+#     print(f"[{tag}] Caching SAS inputs to Parquet (if needed)...")
+#     ensure_parquet_cache(loan_path, loan_cache, f"{tag}-LOAN")
+#     ensure_parquet_cache(lnnote_file, lnnote_cache, f"{tag}-LNNOTE")
+#     ensure_parquet_cache(lncomm_file, lncomm_cache, f"{tag}-LNCOMM")
 
-    return wk, rdate, reptmon, reptyear, loan_cache, lnnote_cache, lncomm_cache
+#     return wk, rdate, reptmon, reptyear, loan_cache, lnnote_cache, lncomm_cache
 
 
 def build_lnnote_datasets(loan_parquet: Path, lnnote_parquet: Path,
-                          lncomm_parquet: Path, entity_op: str):
+                          lncomm_parquet: Path, entity_op: str,
+                          comm_ranges: tuple):
     """
     Read the temporary Parquet files (already filtered to one bank by ENTITY_CD) and replicate:
       4. PROC SORT LNNOTE (KEEP=ACCTNO NOTENO BANKNO STATE) BY ACCTNO NOTENO
@@ -389,6 +394,8 @@ def build_lnnote_datasets(loan_parquet: Path, lnnote_parquet: Path,
 
     entity_op: '<>' for PBB (ENTITY_CD != 'PIBB'), '=' for PIBB (ENTITY_CD = 'PIBB').
     Returns: lnnote1 (polars df), lnnote2 (polars df)
+    comm_ranges: ((lo, hi), ...) ACCTNO ranges accepted for LNCOMM rows that have
+                 no matching LNNOTE key for this bank (LNCOMM has no ENTITY_CD).
     """
     # null ENTITY_CD is treated as blank, so it stays with PBB
     entity_cond = f"TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) {entity_op} 'PIBB'"
@@ -480,11 +487,32 @@ def build_lnnote_datasets(loan_parquet: Path, lnnote_parquet: Path,
     del merged, loan_df, lnnote_df
     gc.collect()
 
+    # con2 = duckdb.connect()
+    # lncomm = con2.execute(f"""
+    #     SELECT * FROM read_parquet('{lncomm_parquet.as_posix()}')
+    #     WHERE {entity_cond}
+    #     ORDER BY ACCTNO, COMMNO
+    # """).pl()
+    # con2.close()
+    # LNCOMM has no ENTITY_CD. Keep a commitment when its (ACCTNO, COMMNO) exists in
+    # this bank's LNNOTE (A and B), or when it has no match there (A and not B) and
+    # ACCTNO falls inside this bank's account range.
+    range_cond = " OR ".join(
+        f"(c.ACCTNO BETWEEN {lo} AND {hi})" for lo, hi in comm_ranges
+    )
     con2 = duckdb.connect()
     lncomm = con2.execute(f"""
-        SELECT * FROM read_parquet('{lncomm_parquet.as_posix()}')
-        WHERE {entity_cond}
-        ORDER BY ACCTNO, COMMNO
+        WITH bank_keys AS (
+            SELECT DISTINCT ACCTNO, COMMNO
+            FROM read_parquet('{lnnote_parquet.as_posix()}')
+            WHERE {entity_cond}
+        )
+        SELECT c.ACCTNO, c.COMMNO, c.CCOLLTRL
+        FROM read_parquet('{lncomm_parquet.as_posix()}') c
+        LEFT JOIN bank_keys b
+               ON c.ACCTNO = b.ACCTNO AND c.COMMNO = b.COMMNO
+        WHERE b.ACCTNO IS NOT NULL
+           OR ({range_cond})
     """).pl()
     con2.close()
 
@@ -1087,6 +1115,7 @@ def write_lnlist_sector(lnnote2: pl.DataFrame, rdate: str, output_path: Path,
 class BankConfig:
     bank_code: str
     entity_op: str          # '<>' for PBB (ENTITY_CD != 'PIBB'), '=' for PIBB (ENTITY_CD = 'PIBB')
+    comm_ranges: tuple      # ACCTNO ranges accepted for LNCOMM rows with no LNNOTE match
     bank_title: str
     lnlisd_txt: Path        # LNLISD / LNLISX  (80 char text data file)
     lnlist_txt: Path        # LNLIST / LNLISR  (136 char RPS report)
@@ -1098,6 +1127,7 @@ BANKS = [
     BankConfig(
         bank_code   = "PBB",
         entity_op   = "<>",
+        comm_ranges = ((2000000000, 2899999999), (8000000000, 8899999999)),
         bank_title  = 'P U B L I C   B A N K   B E R H A D',
         lnlisd_txt  = PBB_LNLISD_TXT,
         lnlist_txt  = PBB_LNLIST_TXT,
@@ -1107,6 +1137,7 @@ BANKS = [
     BankConfig(
         bank_code   = "PIBB",
         entity_op   = "=",
+        comm_ranges = ((2900000000, 2999999999), (8900000000, 8999999999)),
         bank_title  = 'P U B L I C   I S L A M I C   B A N K   B E R H A D',
         lnlisd_txt  = PIBB_LNLISX_TXT,
         lnlist_txt  = PIBB_LNLISR_TXT,
@@ -1128,8 +1159,12 @@ def run_bank(cfg: BankConfig, loan_parquet: Path, lnnote_parquet: Path,
     print(f"\nProcessing {cfg.bank_code} section...")
 
     try:
+        # lnnote1, lnnote2 = build_lnnote_datasets(
+        #     loan_parquet, lnnote_parquet, lncomm_parquet, cfg.entity_op
+        # )
         lnnote1, lnnote2 = build_lnnote_datasets(
-            loan_parquet, lnnote_parquet, lncomm_parquet, cfg.entity_op
+            loan_parquet, lnnote_parquet, lncomm_parquet,
+            cfg.entity_op, cfg.comm_ranges
         )
         print(f"  LNNOTE1 records: {len(lnnote1):,}")
         print(f"  LNNOTE2 records: {len(lnnote2):,}")
@@ -1242,3 +1277,9 @@ if __name__ == '__main__':
     if upload_list:
         print("\nUploading flat TEXT files to eCCRIS via SFTP...")
         sftp_upload_text_files(upload_list)
+
+    _failed = [_cfg.bank_code for _cfg in BANKS if not results.get(_cfg.bank_code)]
+    if _failed:
+        print(f"\n[ERROR] EIBMLNLT FAILED for: {', '.join(_failed)}")
+        sys.exit(1)
+    print("\nEIBMLNLT completed successfully.")
