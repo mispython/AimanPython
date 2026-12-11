@@ -107,3 +107,132 @@ def sftp_upload_to_pivb(local_path: Path, remote_name: str) -> None:
 
 
 
+============================================
+
+from __future__ import annotations
+
+import base64
+import io
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+from datetime import date, datetime, timedelta
+
+import paramiko
+import pandas as pd
+import polars as pl
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from openpyxl import Workbook
+from openpyxl.styles import Font
+
+
+
+
+SFTP_KEY_DIR      = Path("/sas/key")           # folder holding the key files named in HOST_KEY
+
+
+def _resolve_key_file(host_key: str) -> Path:
+    """Locate the HOST_KEY file inside SFTP_KEY_DIR (file name only, no path parts)."""
+    key_path = SFTP_KEY_DIR / Path(host_key).name
+    if not key_path.is_file():
+        raise FileNotFoundError(f"SFTP key file not found: {key_path}")
+    return key_path
+
+
+def _read_ppk_block(lines: list, start: int, count: int) -> bytes:
+    """Decode `count` base64 lines of a .ppk file starting at index `start`."""
+    return base64.b64decode("".join(line.strip() for line in lines[start:start + count]))
+
+
+def _read_mpints(blob: bytes) -> list:
+    """Split an SSH-format blob into its length-prefixed fields."""
+    out, pos = [], 0
+    while pos < len(blob):
+        length = int.from_bytes(blob[pos:pos + 4], "big")
+        pos += 4
+        out.append(blob[pos:pos + length])
+        pos += length
+    return out
+
+
+def load_ppk_rsa_key(ppk_path: Path) -> paramiko.RSAKey:
+    """Load an unencrypted PuTTY .ppk RSA key (paramiko cannot read .ppk directly)."""
+    lines = ppk_path.read_text(encoding="ascii").splitlines()
+    header, public_blob, private_blob = {}, b"", b""
+    i = 0
+    while i < len(lines):
+        name, _, value = lines[i].partition(":")
+        value = value.strip()
+        if name == "Public-Lines":
+            count = int(value)
+            public_blob = _read_ppk_block(lines, i + 1, count)
+            i += count
+        elif name == "Private-Lines":
+            count = int(value)
+            private_blob = _read_ppk_block(lines, i + 1, count)
+            i += count
+        else:
+            header[name] = value
+        i += 1
+
+    if not any(k.startswith("PuTTY-User-Key-File-") and v == "ssh-rsa" for k, v in header.items()):
+        raise RuntimeError(f"{ppk_path.name} is not a PuTTY ssh-rsa key")
+    if header.get("Encryption", "none") != "none":
+        raise RuntimeError(f"{ppk_path.name} is passphrase-protected; not supported here")
+
+    _algo, e_raw, n_raw = _read_mpints(public_blob)
+    d_raw, p_raw, q_raw, iqmp_raw = _read_mpints(private_blob)
+    e, n, d, p, q, iqmp = (
+        int.from_bytes(x, "big") for x in (e_raw, n_raw, d_raw, p_raw, q_raw, iqmp_raw)
+    )
+
+    private_key = rsa.RSAPrivateNumbers(
+        p, q, d, d % (p - 1), d % (q - 1), iqmp, rsa.RSAPublicNumbers(e, n)
+    ).private_key()
+    pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    return paramiko.RSAKey.from_private_key(io.StringIO(pem))
+
+
+
+
+def sftp_upload_to_pivb(local_path: Path, remote_name: str) -> None:
+    """
+    Equivalent of JCL RUNSFTP: put the report to the PIVB LCR file server
+    (home directory, no CD). Binary transfer, because the file is now a real .xlsx
+    (the original lzopts mode=text conversion applied to the old text extract).
+    Key-based login when HOST_KEY is stated in the control file (key file read from
+    SFTP_KEY_DIR), otherwise password login.
+    """
+    sftp_id, sftp_pw, host_ip, host_key = get_sftp_info(LCR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    # HOST_KEY in ctl_dwh_sftp_info is the client login key file, not a server host key,
+    # so strict server host-key pinning is not possible with it.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to {LCR_HOST_DESC} {host_ip} as {sftp_id} ...")
+    if host_key:
+        pkey = load_ppk_rsa_key(_resolve_key_file(host_key))
+        ssh.connect(hostname=host_ip, username=sftp_id, pkey=pkey,
+                    look_for_keys=False, allow_agent=False)
+    else:
+        ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            print(f"  SFTP upload: {local_path.name} -> {remote_name}")
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
+    finally:
+        ssh.close()
+    print("  PIVB upload complete.")
+
+
+
+
