@@ -1144,8 +1144,7 @@ def sftp_upload(local_path: Path, remote_name: str) -> None:
         ssh.close()
     print("  SFTP upload complete.")
 
-# # Hold on for SFTP steps
-# print("\nStep 14: Uploading report via SFTP...")
-# sftp_upload(OUTPUT_FILE, SFTP_REMOTE_FILE)
+print("\nStep 14: Uploading report via SFTP...")
+sftp_upload(OUTPUT_FILE, SFTP_REMOTE_FILE)
 
 print("\nEIIWSTAF complete.")
