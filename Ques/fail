@@ -1,39 +1,57 @@
-SAS_EPOCH_OFFSET_DAYS = 3653   # days from 1960-01-01 (SAS epoch) to 1970-01-01 (Polars epoch)
-
-
-def _sas_date_to_date(col_name: str) -> pl.Expr:
-    """
-    Convert a SAS date serial (days since 1960-01-01) to a Polars Date.
-    Zero or missing values become null (SAS: 0 / . = no date).
-    """
-    col = pl.col(col_name)
-    return (
-        pl.when(col > 0)
-        .then((col - SAS_EPOCH_OFFSET_DAYS).cast(pl.Int32).cast(pl.Date))
-        .otherwise(None)
-    )
+STG_DIR           = Path("/sas/ln/dwh/staging")
+INPUT_LNCOMM_FILE = STG_DIR / "stg_ln_comtfile.sas7bdat"   # STG.STG_LN_COMTFILE (no date suffix)
 
 
 
 
-fcy = fcy_raw.with_columns([
-    (pl.col("CURBAL") / 1000.0).alias("CURBAL"),
-    _sas_date_to_date("OPENDT").alias("OPENDT_D"),
-    _sas_date_to_date("CLOSEDT").alias("CLOSEDT_D"),
-])
+def _build_lnnote(tag: str, note_cache: Path, comm_cache: Path,
+                  is_pibb: bool, costctr_sql: str) -> list:
+    # PBB : ENTITY_CD != 'PIBB' (missing counts as != 'PIBB', as in SAS)
+    # PIBB: ENTITY_CD  = 'PIBB'
+    op = "=" if is_pibb else "<>"
+    note_entity = f"TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) {op} 'PIBB'"
 
-fcy = fcy.with_columns([
-    pl.when(
-        (pl.col("OPENDT_D").dt.year() == REPTYEAR_INT)
-        & (pl.col("OPENDT_D").dt.month() == REPTMON_INT)
-        & (pl.col("CLOSEDT_D").dt.year() == pl.col("OPENDT_D").dt.year())
-        & (pl.col("CLOSEDT_D").dt.month() == pl.col("OPENDT_D").dt.month())
-    ).then(1).otherwise(0).alias("OPCLMH"),
-    pl.when(
-        ~pl.col("OPENIND").fill_null("").str.strip_chars().is_in(["B", "C", "P"])
-    ).then(1).otherwise(0).alias("OSACCT"),
-])
+    # Fallback ACCTNO ranges for commitments with no matching note
+    # (IF A AND NOT B THEN IF ACCTNO in range THEN OUTPUT)
+    if is_pibb:
+        acct_range = ("(c.ACCTNO BETWEEN 2900000000 AND 2999999999 "
+                      "OR c.ACCTNO BETWEEN 8900000000 AND 8999999999)")
+    else:
+        acct_range = ("(c.ACCTNO BETWEEN 2000000000 AND 2899999999 "
+                      "OR c.ACCTNO BETWEEN 8000000000 AND 8899999999)")
 
-
-
-
+    con = duckdb.connect(database=":memory:")
+    out_rows = con.execute(f"""
+        WITH note_keys AS (            -- DATA LNNOTE; KEEP ACCTNO COMMNO; NODUPKEY
+            SELECT DISTINCT ACCTNO, COMMNO
+            FROM read_parquet('{note_cache.as_posix()}')
+            WHERE {note_entity}
+        ),
+        comm AS (                      -- DATA LNCOMM; MERGE LNCOMM(IN=A) LNNOTE(IN=B)
+            SELECT c.ACCTNO, c.COMMNO, c.REVOVLI, c.CORGAMT, c.CCURAMT
+            FROM read_parquet('{comm_cache.as_posix()}') c
+            WHERE EXISTS (SELECT 1 FROM note_keys k
+                          WHERE k.ACCTNO = c.ACCTNO AND k.COMMNO = c.COMMNO)
+               OR {acct_range}
+        )
+        SELECT
+            n.LOANTYPE, n.NTBRCH, n.ORGTYPE, n.ACCTNO, n.COMMNO, n.CURBAL,
+            n.NOTENO, n.NAME, n.ISSUEDT, n.PAIDIND, n.BLDATE, n.BILPAY,
+            n.PAYAMT, n.INTRATE, n.STAFFNO, n.PAYEFFDT, n.ORGBAL, n.LASTTRAN,
+            n.LSTTRNAM, n.LSTTRNCD, n.RESTIND, n.FLAG1, n.FRELEAS,
+            CASE
+                WHEN COALESCE(n.COMMNO, 0) > 0 AND c.REVOVLI = 'N' THEN c.CORGAMT
+                WHEN COALESCE(n.COMMNO, 0) > 0                     THEN c.CCURAMT
+                ELSE n.ORGBAL
+            END AS APPRLIMT
+        FROM read_parquet('{note_cache.as_posix()}') n
+        LEFT JOIN comm c
+               ON n.ACCTNO = c.ACCTNO AND n.COMMNO = c.COMMNO
+        WHERE (n.LOANTYPE IS NULL OR n.LOANTYPE <= 61
+               OR n.LOANTYPE IN (100,102,103,104,105))
+          AND {note_entity.replace('ENTITY_CD', 'n.ENTITY_CD')}
+          AND {costctr_sql}
+    """).pl().to_dicts()
+    con.close()
+    print(f"  [{tag}] LNNOTE rows after merge with LNCOMM: {len(out_rows):,}")
+    return out_rows
