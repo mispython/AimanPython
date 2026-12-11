@@ -137,10 +137,12 @@ MNILN_DIR = BASE_DIR / "ln/dwh/enrichment"
 INPUT_LNCOMM_FILE = MNILN_DIR / f"enrh_ln_comm_m{REPTMON}.sas7bdat"
 
 # //CISLN DD DSN=SAP.PBB.CISBEXT.DP
-INPUT_CISLN_DEPOSIT_FILE = Path("/dwh/rs_cis") / f"cisr1ca{REPTMON}{NOWK}{REPTYEA2}.sas7bdat"
+CIS_DIR = Path("/dwh/rs_cis")
+INPUT_CISLN_DEPOSIT_FILE = CIS_DIR / f"cisr1ca{REPTMON}{NOWK}{REPTYEA2}.sas7bdat"
 
 # //CISDP DD DSN=SAP.PBB.CRM.CISBEXT
-INPUT_CISDP_DEPOSIT_FILE = BASE_DIR / "cis/mart/enrichment" / "enrh_exdwh_cisr1.sas7bdat"
+INPUT_CISDP_SA_FILE = CIS_DIR / f"cisr1sa{REPTMON}{NOWK}{REPTYEA2}.sas7bdat"
+INPUT_CISDP_FD_FILE = CIS_DIR / f"cisr1fd{REPTMON}{NOWK}{REPTYEA2}.sas7bdat"
 
 # //FORATE DD DSN=SAP.PBB.FCYCA -- FORATE.FORATE / FORATE.FORATEBKP
 FORATE_DIR = Path("/exdwh/host/forate")
@@ -362,6 +364,26 @@ def _build_fd_fd_parquet(fd_cert_raw: Path, deposit_fd_cache: Path, dst: Path) -
     return dst
 
 
+def _build_cisdp_parquet(cis_sa: Path, cis_fd: Path, dst: Path) -> Path:
+    """CISDP (SAP.PBB.CRM.CISBEXT): stack cisr1sa and cisr1fd into one CIS dataset.
+    Columns are matched by name; rows from both files are kept as they are."""
+    print("  [CISDP] Combining cisr1sa + cisr1fd ...")
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT * FROM read_parquet('{cis_sa.as_posix()}')
+                UNION ALL BY NAME
+                SELECT * FROM read_parquet('{cis_fd.as_posix()}')
+            ) TO '{dst.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)
+        """)
+        kept = con.execute(f"SELECT COUNT(*) FROM read_parquet('{dst.as_posix()}')").fetchone()[0]
+    finally:
+        con.close()
+    print(f"  [CISDP] Done - {kept:,} rows kept.")
+    return dst
+
+
 # ============================================================================
 # SFTP TO EDW (FTPTOP50)
 # ============================================================================
@@ -425,7 +447,11 @@ def main() -> None:
 
         # Sources with no PBB/PIBB split
         cisln_deposit_cache = _load_cached(INPUT_CISLN_DEPOSIT_FILE, tmp_dir, "CISLN.DEPOSIT")
-        cisdp_deposit_cache = _load_cached(INPUT_CISDP_DEPOSIT_FILE, tmp_dir, "CISDP.DEPOSIT")
+        cisdp_sa_raw        = _load_cached(INPUT_CISDP_SA_FILE, tmp_dir, "CISDP raw SA")
+        cisdp_fd_raw        = _load_cached(INPUT_CISDP_FD_FILE, tmp_dir, "CISDP raw FD")
+        cisdp_deposit_cache = _build_cisdp_parquet(cisdp_sa_raw, cisdp_fd_raw, tmp_dir / "CISDP__DEPOSIT.parquet")
+        cisdp_sa_raw.unlink(missing_ok=True)         # raw SA / FD parts are not needed after this point
+        cisdp_fd_raw.unlink(missing_ok=True)
         forate_cache        = _load_cached(INPUT_FORATE_FILE, tmp_dir, "FORATE")
         foratebkp_cache     = _load_cached(INPUT_FORATEBKP_FILE, tmp_dir, "FORATEBKP")
         dciwh_dci_cache     = _load_cached(INPUT_DCIWH_DIR / f"dci{reptmon}{nowk}{reptyea2}.sas7bdat", tmp_dir, "DCIWH.DCI")
