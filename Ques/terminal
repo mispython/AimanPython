@@ -1,82 +1,22 @@
-CLOSEDT
-24384
-23826
-23834
-.
-.
-24396
-24396
-24396
-24391
-24394
-
-
-
-OPENDT
-24384
-17343
-17374
-17378
-17394
-24396
-24396
-24396
-24391
-
-
-
-
-
-1	"""
-2	from datetime import date
-3	from pathlib import Path
-4	import pandas as pd
-5	OUTPUT_DIR     = Path("/host_pq/mis/output/report/EIBDRBDP")
-6	CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
-7	BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
-8	def get_batch_date(source_system_cd: str) -> date:
-9	REPTDATE = get_batch_date(BATCH_SOURCE)
-10	    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
-11	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
-12	    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
-13	    if hit.empty:
-14	    return pd.Timestamp(hit.iloc[0]).date()
-15	MMYY     = REPTDATE.strftime("%m%y")       # %OMM%OYY
-16	DDMMYY   = REPTDATE.strftime("%d%m%y")     # %ODD%OMM%OYY
-17	    OUTPUT_DIR / f"EIBDRB01@{MMYY}.TXT",     # DD01
-18	    OUTPUT_DIR / f"EIBDRB2A@{DDMMYY}.TXT",   # DD02
-19	    OUTPUT_DIR / f"EIBDRB2B@{DDMMYY}.TXT",   # DD03
-20	STALE_OUTPUTS = [
-21	def delete_stale_outputs() -> None:
-22	if __name__ == "__main__":
-23	    delete_stale_outputs()
-24	    print("Step 0: Deleting stale catalogued outputs (if present)...")
-Step 0: Deleting stale catalogued outputs (if present)...
-25	    for path in STALE_OUTPUTS:
-26	        if path.exists():
-27	            print(f"  Not found (nothing to delete): {path}")
-  Not found (nothing to delete): /host_pq/mis/output/report/EIBDRBDP/EIBDRB01@1226.TXT
-  Not found (nothing to delete): /host_pq/mis/output/report/EIBDRBDP/EIBDRB2A@101226.TXT
-  Not found (nothing to delete): /host_pq/mis/output/report/EIBDRBDP/EIBDRB2B@101226.TXT
-28	    import EIBDRB01  # noqa: F401,E402
-Step 1: Deriving report date...
-  Report date : 10/12/26
-  Year/Mon/Day: 2026/12/10
-
-Step 2: Resolving DEPO (FCY FD) / WALK (Walker) file names...
-  FCY (DEPO.FD)     : fcyfd261210.sas7bdat
-  WK  (WALK.WKDTL)  : wkdtl261210.sas7bdat
-
-Step 4: Building FCY (FD) dataset...
-  [FCY] Converting fcyfd261210.sas7bdat -> temporary parquet ...
-  [FCY] Done - 51,224 rows.
+309	    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+310	    print(f"  Connecting to {LCR_HOST_DESC} {host_ip} as {sftp_id} ...")
+  Connecting to PIVB LCR File Server 192.168.56.10 as sas2finlcr ...
+311	    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
 Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIBDRBDP.py", line 74, in <module>
-    import EIBDRB01  # noqa: F401,E402
-  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 296, in <module>
-    fcy = fcy_raw.with_columns([
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/dataframe/frame.py", line 9141, in with_columns
-    return self.lazy().with_columns(*exprs, **named_exprs).collect(_eager=True)
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/lazyframe/frame.py", line 2032, in collect
-    return wrap_df(ldf.collect(callback))
-polars.exceptions.SchemaError: expected output type 'Date', got 'Float64'; set `return_dtype` to the proper datatype
+  File "/sas/pythonITD/mis/Job/EIVDNSFR.py", line 818, in <module>
+    main()
+  File "/sas/pythonITD/mis/Job/EIVDNSFR.py", line 808, in main
+    sftp_upload_to_pivb(xlsx_path, remote_name)
+  File "/sas/pythonITD/mis/Job/EIVDNSFR.py", line 727, in sftp_upload_to_pivb
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/client.py", line 483, in connect
+    self._auth(
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/client.py", line 814, in _auth
+    raise saved_exception
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/client.py", line 801, in _auth
+    self._transport.auth_password(username, password)
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/transport.py", line 1632, in auth_password
+    return self.auth_handler.wait_for_response(my_event)
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/auth_handler.py", line 263, in wait_for_response
+    raise e
+paramiko.ssh_exception.AuthenticationException: Authentication failed.
