@@ -23,12 +23,14 @@ Original JCL/DD mapping:
 
 import gc
 import re
+import tempfile
 from datetime import date
 from pathlib import Path
 from typing import Optional
 
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
