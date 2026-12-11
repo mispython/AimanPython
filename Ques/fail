@@ -1,93 +1,109 @@
-# //LOAN DD (LNCOMM) -- built from LN NOTE + COMTFILE (replaces enrh_ln_comm, which has no ENTITY_CD)
-LN_ENRH_DIR = BASE_DIR / "ln/dwh/enrichment"
-LN_STG_DIR  = BASE_DIR / "ln/dwh/staging"
-INPUT_LNNOTE_FILE  = LN_ENRH_DIR / f"enrh_ln_note_d{REPTDAY}.sas7bdat"
-INPUT_COMTFILE_FILE = LN_STG_DIR / "stg_ln_comtfile.sas7bdat"
+import base64
+import io
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 
 
 
-def _build_lncomm_parquet(note_cache: Path, comt_cache: Path, dst: Path) -> Path:
-    """LNCOMM (PBB): LNNOTE (ENTITY_CD != 'PIBB', NODUPKEY ACCTNO/COMMNO) merged with COMTFILE.
-    A and B -> output; A and not B -> output only if ACCTNO is in the PBB ranges."""
-    print("  [LNCOMM] Building from LN NOTE + COMTFILE ...")
-    con = duckdb.connect(database=":memory:")
+SFTP_KEY_DIR = Path("/sas/key")   # folder holding the key files named in HOST_KEY
+
+
+def _resolve_key_file(host_key: str) -> Path:
+    """Locate the HOST_KEY file inside SFTP_KEY_DIR (file name only, no path parts)."""
+    key_path = SFTP_KEY_DIR / Path(host_key).name
+    if not key_path.is_file():
+        raise FileNotFoundError(f"SFTP key file not found: {key_path}")
+    return key_path
+
+
+def _read_ppk_block(lines: list, start: int, count: int) -> bytes:
+    return base64.b64decode("".join(line.strip() for line in lines[start:start + count]))
+
+
+def _read_mpints(blob: bytes) -> list:
+    """Split an SSH-format blob into its length-prefixed fields."""
+    out, pos = [], 0
+    while pos < len(blob):
+        length = int.from_bytes(blob[pos:pos + 4], "big")
+        pos += 4
+        out.append(blob[pos:pos + length])
+        pos += length
+    return out
+
+
+def load_ppk_rsa_key(ppk_path: Path) -> paramiko.RSAKey:
+    """Load an unencrypted PuTTY .ppk RSA key (paramiko cannot read .ppk directly)."""
+    lines = ppk_path.read_text(encoding="ascii").splitlines()
+    header, public_blob, private_blob = {}, b"", b""
+    i = 0
+    while i < len(lines):
+        name, _, value = lines[i].partition(":")
+        value = value.strip()
+        if name == "Public-Lines":
+            count = int(value)
+            public_blob = _read_ppk_block(lines, i + 1, count)
+            i += count
+        elif name == "Private-Lines":
+            count = int(value)
+            private_blob = _read_ppk_block(lines, i + 1, count)
+            i += count
+        else:
+            header[name] = value
+        i += 1
+
+    if not any(k.startswith("PuTTY-User-Key-File-") and v == "ssh-rsa" for k, v in header.items()):
+        raise RuntimeError(f"{ppk_path.name} is not a PuTTY ssh-rsa key")
+    if header.get("Encryption", "none") != "none":
+        raise RuntimeError(f"{ppk_path.name} is passphrase-protected; not supported here")
+
+    _algo, e_raw, n_raw = _read_mpints(public_blob)
+    d_raw, p_raw, q_raw, iqmp_raw = _read_mpints(private_blob)
+    e, n, d, p, q, iqmp = (int.from_bytes(x, "big") for x in (e_raw, n_raw, d_raw, p_raw, q_raw, iqmp_raw))
+
+    private_key = rsa.RSAPrivateNumbers(
+        p, q, d, d % (p - 1), d % (q - 1), iqmp, rsa.RSAPublicNumbers(e, n)
+    ).private_key()
+    pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    return paramiko.RSAKey.from_private_key(io.StringIO(pem))
+
+
+
+
+def sftp_upload_to_pivb(local_path: Path, remote_name: str) -> None:
+    """
+    Equivalent of JCL RUNSFTP: put the report to the PIVB LCR file server
+    (home directory, no CD). Binary transfer (real .xlsx).
+    Key-based login when HOST_KEY is stated in the control file, else password.
+    """
+    sftp_id, sftp_pw, host_ip, host_key = get_sftp_info(LCR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to {LCR_HOST_DESC} {host_ip} as {sftp_id} ...")
+    if host_key:
+        pkey = load_ppk_rsa_key(_resolve_key_file(host_key))
+        ssh.connect(hostname=host_ip, username=sftp_id, pkey=pkey,
+                    look_for_keys=False, allow_agent=False)
+    else:
+        ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
     try:
-        con.execute(f"""
-            COPY (
-                WITH note AS (
-                    SELECT DISTINCT CAST(ACCTNO AS BIGINT) AS ACCTNO, CAST(COMMNO AS BIGINT) AS COMMNO
-                    FROM read_parquet('{note_cache.as_posix()}')
-                ),
-                comt AS (
-                    SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO, CAST(COMMNO AS BIGINT) AS COMMNO, CUSEDAMT
-                    FROM read_parquet('{comt_cache.as_posix()}')
-                )
-                SELECT c.ACCTNO, c.COMMNO, c.CUSEDAMT
-                FROM comt c
-                LEFT JOIN note n ON c.ACCTNO = n.ACCTNO AND c.COMMNO = n.COMMNO
-                WHERE n.ACCTNO IS NOT NULL
-                   OR (c.ACCTNO BETWEEN 2000000000 AND 2899999999)
-                   OR (c.ACCTNO BETWEEN 8000000000 AND 8899999999)
-                ORDER BY c.ACCTNO, c.COMMNO
-            ) TO '{dst.as_posix()}' (FORMAT PARQUET, COMPRESSION SNAPPY)
-        """)
-        kept = con.execute(f"SELECT COUNT(*) FROM read_parquet('{dst.as_posix()}')").fetchone()[0]
+        sftp = ssh.open_sftp()
+        try:
+            print(f"  SFTP upload: {local_path.name} -> {remote_name}")
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
     finally:
-        con.close()
-    print(f"  [LNCOMM] Done - {kept:,} rows kept.")
-    return dst
+        ssh.close()
+    print("  PIVB upload complete.")
 
 
 
 
-                   OR (c.ACCTNO BETWEEN 2900000000 AND 2999999999)
-                   OR (c.ACCTNO BETWEEN 8900000000 AND 8999999999)
-
-
-
-
-        lnnote_cache = _load_cached(INPUT_LNNOTE_FILE, tmp_dir, "LNNOTE", exclude_pibb=True)
-        comt_cache   = _load_cached(INPUT_COMTFILE_FILE, tmp_dir, "COMTFILE")
-        lncomm_cache = _build_lncomm_parquet(lnnote_cache, comt_cache, tmp_dir / "LN__LNCOMM.parquet")
-        lnnote_cache.unlink(missing_ok=True)
-        comt_cache.unlink(missing_ok=True)
-
-
-
-
-keep_pibb_only=True
-
-
-
-
-===============================
-
-def _derive_reptdate_context() -> dict:
-    """DATA BNM.REPTDATE; SELECT(DAY(REPTDATE)) ...
-    The job runs on the 2nd/3rd of the month, so the DP batch date is the 1st/2nd.
-    The report date must be the month end of the previous month:
-        batch 01/10 -> 30/09 ; batch 02/01 -> 31/12.
-    NOWK uses exact-day matching (8/15/22/else->4), matching the SAS source;
-    a month-end date therefore always gives NOWK = '4'."""
-    batch_date = get_batch_date(BATCH_SOURCE)
-    # First day of the batch month minus one day = last day of the previous month
-    reptdate = batch_date.replace(day=1) - timedelta(days=1)
-    day = reptdate.day
-    nowk = "1" if day == 8 else "2" if day == 15 else "3" if day == 22 else "4"
-    rd_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    if reptdate.year % 4 == 0:
-        rd_days[1] = 29
-    return {
-        "reptdate": reptdate, "tdate": reptdate, "nowk": nowk,
-        "reptyear": reptdate.strftime("%Y"), "reptyea2": reptdate.strftime("%y"),
-        "reptmon": reptdate.strftime("%m"), "reptday": reptdate.strftime("%d"),
-        "rdate": reptdate.strftime("%d/%m/%y"),
-        "rpyr": reptdate.year, "rpmth": reptdate.month, "rpday": reptdate.day,
-        "rd_days": rd_days,
-    }
-
-
-
-
-from datetime import date, timedelta
