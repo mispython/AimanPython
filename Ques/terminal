@@ -24,3 +24,19 @@ AACAW0BxtMaeb8UY+hpJ8H2wEDW1/AAhOqWIjgKkQOQgmA5UBOHu7MD1buj+YUEh
 QxFrtXNBvTIEBVAn0xY3w2T+ayipZOE30NnGWktjLnv+ERqZfTeLyEgetMedWXK1
 cqWSxd5cEY2HV2gwdVFf1QcNgSbM7WImYElfu1u8gxSRSmM=
 Private-MAC: 4b10b88bfaadb3289f3f67ad5f828168f2e0a619
+
+
+
+
+
+(virt_edw_dev) [sas_edw_dev@svdwh004 Data_Warehouse]$ pip show paramiko
+Name: paramiko
+Version: 3.5.1
+Summary: SSH2 protocol library
+Home-page: https://paramiko.org
+Author: Jeff Forcier
+Author-email: jeff@bitprophet.org
+License: LGPL
+Location: /sas/python/virt_edw_dev/lib/python3.9/site-packages
+Requires: bcrypt, cryptography, pynacl
+Required-by: sshtunnel
