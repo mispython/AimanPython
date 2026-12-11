@@ -1,22 +1,26 @@
-309	    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-310	    print(f"  Connecting to {LCR_HOST_DESC} {host_ip} as {sftp_id} ...")
-  Connecting to PIVB LCR File Server 192.168.56.10 as sas2finlcr ...
-311	    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIVDNSFR.py", line 818, in <module>
-    main()
-  File "/sas/pythonITD/mis/Job/EIVDNSFR.py", line 808, in main
-    sftp_upload_to_pivb(xlsx_path, remote_name)
-  File "/sas/pythonITD/mis/Job/EIVDNSFR.py", line 727, in sftp_upload_to_pivb
-    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/client.py", line 483, in connect
-    self._auth(
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/client.py", line 814, in _auth
-    raise saved_exception
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/client.py", line 801, in _auth
-    self._transport.auth_password(username, password)
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/transport.py", line 1632, in auth_password
-    return self.auth_handler.wait_for_response(my_event)
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/paramiko/auth_handler.py", line 263, in wait_for_response
-    raise e
-paramiko.ssh_exception.AuthenticationException: Authentication failed.
+PuTTY-User-Key-File-2: ssh-rsa
+Encryption: none
+Comment: rsa-key-20240130
+Public-Lines: 6
+AAAAB3NzaC1yc2EAAAABJQAAAQEA09iEcKF8uET0aP36uWPJv2zvU7c3f3kFl+tT
+3XXcdCGk+hjWZhbKFSSTRbKVX6O61zJF7LDkAPuEbJcPckpu35Qfzrv35HfRPn8/
+vqEOuFVAfrKCfTctElZFvcL6VEqxMFpYCmiFM3p9AkhkNknzficmno9Y5XZhnqKP
+UEN1tgRqARbq+JLpUcLFNwEFnCDG/k6bNvkSA3rEc8TppaxiNQzYU9Lgw7mAoc12
+XkhvaIcwCOuXuo2UiPBrz0+c0burIobdpnUddeOMak//AgOUmlInf+08ZSXcrMQ+
+I12rR7KIv/kJ9Bz7o6tfXN0AOBS/v9lYA9Z76u7YSGMHXfJ9Ow==
+Private-Lines: 14
+AAABAQCxfg4ZLVqoOcXbbQJ/pqIc7JEqdulPIDUeazhtcJYcHDBHKZEJbQotY9VW
+EiofsrFMhBESarExQW7zMnS5s/wHbkQpwBTiA4XMlCCmop2hXC8eCy8O9uCS0qki
+cu1pN6k2WYgIuG+Z1VP6/mHMntLtJ7iSr3P+hcdpPBc1aPPrhaCLgkCf0y2lVFsk
+2ineKrq5Xhy6nJGXLz5Bm8THREDqrmWQwWlPi+VTPbZmPvVgLfNibzcYn/877muy
+bUKjQzohI2jR/RSZWyvcTMtAueC9rxEOMtEPQU6eCoXxISXju/fmoJPextqz8Vfg
+WfrMhU+dIWN0UWSPPnmGe9jvUDglAAAAgQD+/8s5f12X64OWrrp9zcpC5lIeAEzP
+WDj4Cuxhdx3NfyFy1hWq0Xr6Hn505zvr5V1nUX22ZLc8PWiPjj86zOW6B8NLNF8Y
++u9n8u1pNv9M/DJ0Y7P1oBYw6Dote97y8oKPPPNHUjmfMvaeMfkFc/QjWCr6IpnH
+SWgpu/7dKpAS/QAAAIEA1K1dpmfebX/iwb9jLItdUqYYjHj5pWpsghqJ+Cfyy1vA
+aCOMCtVdvx/01S6P0kHqrnu/2WG8isHvbDqN+bWWOByAiPNTTv2435m8mvFgO2Dj
+ZPKAwNwk0hAq7Ki6QMmBLHgECeJQ24lraMyJGb+Bf3JU97E+p/aOsiWvUJGfkpcA
+AACAW0BxtMaeb8UY+hpJ8H2wEDW1/AAhOqWIjgKkQOQgmA5UBOHu7MD1buj+YUEh
+QxFrtXNBvTIEBVAn0xY3w2T+ayipZOE30NnGWktjLnv+ERqZfTeLyEgetMedWXK1
+cqWSxd5cEY2HV2gwdVFf1QcNgSbM7WImYElfu1u8gxSRSmM=
+Private-MAC: 4b10b88bfaadb3289f3f67ad5f828168f2e0a619
