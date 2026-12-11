@@ -1,105 +1,38 @@
-import os
-import gc
-import math
-import shutil
-import sys
-import tempfile
+SAS_EPOCH_OFFSET_DAYS = 3653   # days from 1960-01-01 (SAS epoch) to 1970-01-01 (Polars epoch)
 
 
-
-
-REPTMON  = REPTDATE.strftime("%m")
-REPTDAY  = REPTDATE.strftime("%d")
-REPTYY   = REPTDATE.strftime("%y")
-
-
-
-
-def build_lnnote_datasets(loan_parquet: Path, lnnote_parquet: Path,
-                          lncomm_parquet: Path, entity_op: str,
-                          comm_ranges: tuple):
-
-
-
-
-    comm_ranges: ((lo, hi), ...) ACCTNO ranges accepted for LNCOMM rows that have
-                 no matching LNNOTE key for this bank (LNCOMM has no ENTITY_CD).
-
-
-
-
-    # LNCOMM has no ENTITY_CD. Keep a commitment when its (ACCTNO, COMMNO) exists in
-    # this bank's LNNOTE (A and B), or when it has no match there (A and not B) and
-    # ACCTNO falls inside this bank's account range.
-    range_cond = " OR ".join(
-        f"(c.ACCTNO BETWEEN {lo} AND {hi})" for lo, hi in comm_ranges
+def _sas_date_to_date(col_name: str) -> pl.Expr:
+    """
+    Convert a SAS date serial (days since 1960-01-01) to a Polars Date.
+    Zero or missing values become null (SAS: 0 / . = no date).
+    """
+    col = pl.col(col_name)
+    return (
+        pl.when(col > 0)
+        .then((col - SAS_EPOCH_OFFSET_DAYS).cast(pl.Int32).cast(pl.Date))
+        .otherwise(None)
     )
-    con2 = duckdb.connect()
-    lncomm = con2.execute(f"""
-        WITH bank_keys AS (
-            SELECT DISTINCT ACCTNO, COMMNO
-            FROM read_parquet('{lnnote_parquet.as_posix()}')
-            WHERE {entity_cond}
-        )
-        SELECT c.*
-        FROM read_parquet('{lncomm_parquet.as_posix()}') c
-        LEFT JOIN bank_keys b
-               ON c.ACCTNO = b.ACCTNO AND c.COMMNO = b.COMMNO
-        WHERE b.ACCTNO IS NOT NULL
-           OR ({range_cond})
-    """).pl()
-    con2.close()
 
 
 
 
-    bank_code: str
-    entity_op: str          # '<>' for PBB (ENTITY_CD != 'PIBB'), '=' for PIBB (ENTITY_CD = 'PIBB')
-    comm_ranges: tuple      # ACCTNO ranges accepted for LNCOMM rows with no LNNOTE match
-    bank_title: str
+fcy = fcy_raw.with_columns([
+    (pl.col("CURBAL") / 1000.0).alias("CURBAL"),
+    _sas_date_to_date("OPENDT").alias("OPENDT_D"),
+    _sas_date_to_date("CLOSEDT").alias("CLOSEDT_D"),
+])
 
-
-
-
-        comm_ranges = ((2000000000, 2899999999), (8000000000, 8899999999)),
-
-
-
-
-        comm_ranges = ((2900000000, 2999999999), (8900000000, 8999999999)),
-
-
-
-
-        lnnote1, lnnote2 = build_lnnote_datasets(
-            loan_parquet, lnnote_parquet, lncomm_parquet,
-            cfg.entity_op, cfg.comm_ranges
-        )
-
-
-
-
-    if upload_list:
-        print("\nUploading flat TEXT files to eCCRIS via SFTP...")
-        sftp_upload_text_files(upload_list)
-
-    _failed = [_cfg.bank_code for _cfg in BANKS if not results.get(_cfg.bank_code)]
-    if _failed:
-        print(f"\n[ERROR] EIBMLNLT FAILED for: {', '.join(_failed)}")
-        sys.exit(1)
-    print("\nEIBMLNLT completed successfully.")
-
-
-
-
-STG_DIR     = Path("/sas/ln/dwh/staging")
-LNCOMM_FILE = STG_DIR / "stg_ln_comtfile.sas7bdat"   # SAS: STG.STG_LN_COMTFILE
-
-
-
-
-        SELECT c.ACCTNO, c.COMMNO, c.CCOLLTRL
-        FROM read_parquet('{lncomm_parquet.as_posix()}') c
+fcy = fcy.with_columns([
+    pl.when(
+        (pl.col("OPENDT_D").dt.year() == REPTYEAR_INT)
+        & (pl.col("OPENDT_D").dt.month() == REPTMON_INT)
+        & (pl.col("CLOSEDT_D").dt.year() == pl.col("OPENDT_D").dt.year())
+        & (pl.col("CLOSEDT_D").dt.month() == pl.col("OPENDT_D").dt.month())
+    ).then(1).otherwise(0).alias("OPCLMH"),
+    pl.when(
+        ~pl.col("OPENIND").fill_null("").str.strip_chars().is_in(["B", "C", "P"])
+    ).then(1).otherwise(0).alias("OSACCT"),
+])
 
 
 
