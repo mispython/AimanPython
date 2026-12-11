@@ -1,87 +1,53 @@
-Program start : 2026/12/10 08:13:33
-
 1	"""
-2	import gc
-3	import sys
-4	import tempfile
-5	from datetime import date, datetime
-6	from pathlib import Path
-7	import duckdb
-8	import pandas as pd
-9	import pyarrow as pa
-10	import pyarrow.parquet as pq
-11	import DALWPBBD    # %INC PGM(DALWPBBD) equivalent -- build_savg_curn_dept()
-12	import EIBMRLFI    # %INC PGM(EIBMRLFI) equivalent -- main() drives KALMLIQI
-13	BATCH_DATE_CTL_FILE = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
-14	BATCH_SOURCE = "SAS"    # SOURCE_SYSTEM_CD used for the report date
-15	INPUT_DEPOSIT_INTG_DIR = Path("/sas/deposit/dwh/integration")
-16	INPUT_DEPOSIT_ENRH_DIR = Path("/sas/deposit/dwh/enrichment")
-17	INPUT_LNCOMM_DIR       = Path("/sas/ln/dwh/enrichment")
-18	INPUT_LOAN_DIR         = Path("/dwh/dwh_m/tempsource/ln")
-19	INPUT_KAPITI_DIR       = Path("/exdwh/host/kapiti")
-20	INPUT_CISDP_DIR        = Path("/dwh/rs_cis")    # CISDP DD (SAP.PBB.CRM.CISBEXT)
-21	OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBMLIQI")
-22	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-23	TEMP_DIR   = None       # None = system temp; set a path if the default temp area is too small
-24	CHUNK_ROWS = 500_000
-25	CONVERSIONS = [
-26	def get_batch_date_dwh(source_system_cd: str) -> str:
-27	def get_report_date() -> date:
-28	def resolve_inputs(reptdate: date) -> dict:
-29	def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
-30	                   exclude_pibb: bool = False) -> None:
-31	def build_pbb_fd_parquet(main_fd_parquet: Path, fd_parquet: Path, out_parquet: Path) -> None:
-32	def build_cisdp_parquet(cisdp_sa_parquet: Path, cisdp_fd_parquet: Path,
-33	                        out_parquet: Path) -> None:
-34	def main() -> int:
-35	if __name__ == "__main__":
-36	    sys.exit(main())
-37	    print("EIBMLIQI: Starting Islamic New Liquidity Framework job stream...")
-EIBMLIQI: Starting Islamic New Liquidity Framework job stream...
-38	    try:
-39	        reptdate = get_report_date()
-40	    batch_dt = datetime.strptime(get_batch_date_dwh(BATCH_SOURCE), "%Y-%m-%d %H:%M:%S")
-41	    if not BATCH_DATE_CTL_FILE.exists():
-42	    ctl = pd.read_sas(BATCH_DATE_CTL_FILE, format="sas7bdat", encoding="utf-8")
-43	    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
-44	    rows = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd]
-45	    if rows.empty:
-46	    batch_dttm = pd.to_datetime(rows.iloc[0]["BATCH_DTTM"])
-47	    return batch_dttm.strftime("%Y-%m-%d %H:%M:%S")
-48	    return batch_dt.date()
-49	        print(f"  Report date : {reptdate}")
-  Report date : 2026-12-09
-50	        inputs = resolve_inputs(reptdate)
-51	    day_ = reptdate.day
-52	    nowk = "1" if day_ == 8 else "2" if day_ == 15 else "3" if day_ == 22 else "4"
-53	    reptmon = reptdate.strftime("%m")
-54	    reptday = reptdate.strftime("%d")
-55	    reptyy  = reptdate.strftime("%y")
-56	        "MAIN_FD": INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_fd_d{reptday}.sas7bdat",
-57	        "FD":      INPUT_DEPOSIT_ENRH_DIR / f"enrh_dp_fd_cert_d{reptday}.sas7bdat",
-58	        "CURRENT": INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_current_d{reptday}.sas7bdat",
-59	        "SAVING":  INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_saving_d{reptday}.sas7bdat",
-60	        "CISDP_SA":   INPUT_CISDP_DIR / f"cisr1sa{reptmon}{nowk}{reptyy}.sas7bdat",
-61	        "CISDP_FD":   INPUT_CISDP_DIR / f"cisr1fd{reptmon}{nowk}{reptyy}.sas7bdat",
-62	        "LNCOMM":  INPUT_LNCOMM_DIR / f"enrh_ln_comm_d{reptday}.sas7bdat",
-63	        "LOAN":    INPUT_LOAN_DIR / f"loan{reptmon}{nowk}.sas7bdat",
-64	        "K1TBL":   INPUT_KAPITI_DIR / f"k1tbl{reptmon}{nowk}.sas7bdat",
-65	        "K3TBL":   INPUT_KAPITI_DIR / f"k3tbl{reptmon}{nowk}.sas7bdat",
-66	    inputs = {
-67	    missing = [str(p) for p in inputs.values() if not p.exists()]
-68	    if missing:
-69	        raise FileNotFoundError(
-70	            "Expected input file(s) not found:\n  " + "\n  ".join(missing)
-71	            + f"\nDerived from report date {reptdate} with NOWK={nowk}."
-72	    except Exception as exc:
-73	        print(f"EIBMLIQI: job failed - {exc}")
-EIBMLIQI: job failed - Expected input file(s) not found:
-  /dwh/rs_cis/cisr1sa12426.sas7bdat
-  /dwh/rs_cis/cisr1fd12426.sas7bdat
-  /exdwh/host/kapiti/k1tbl124.sas7bdat
-  /exdwh/host/kapiti/k3tbl124.sas7bdat
-Derived from report date 2026-12-09 with NOWK=4.
-74	        return 4
+2	from datetime import date
+3	from pathlib import Path
+4	import pandas as pd
+5	OUTPUT_DIR     = Path("/host_pq/mis/output/report/EIBDRBDP")
+6	CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+7	BATCH_SOURCE   = "DP"          # SOURCE_SYSTEM_CD used for the report date
+8	def get_batch_date(source_system_cd: str) -> date:
+9	REPTDATE = get_batch_date(BATCH_SOURCE)
+10	    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+11	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+12	    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+13	    if hit.empty:
+14	    return pd.Timestamp(hit.iloc[0]).date()
+15	MMYY     = REPTDATE.strftime("%m%y")       # %OMM%OYY
+16	DDMMYY   = REPTDATE.strftime("%d%m%y")     # %ODD%OMM%OYY
+17	    OUTPUT_DIR / f"EIBDRB01@{MMYY}.TXT",     # DD01
+18	    OUTPUT_DIR / f"EIBDRB2A@{DDMMYY}.TXT",   # DD02
+19	    OUTPUT_DIR / f"EIBDRB2B@{DDMMYY}.TXT",   # DD03
+20	STALE_OUTPUTS = [
+21	def delete_stale_outputs() -> None:
+22	if __name__ == "__main__":
+23	    delete_stale_outputs()
+24	    print("Step 0: Deleting stale catalogued outputs (if present)...")
+Step 0: Deleting stale catalogued outputs (if present)...
+25	    for path in STALE_OUTPUTS:
+26	        if path.exists():
+27	            print(f"  Not found (nothing to delete): {path}")
+  Not found (nothing to delete): /host_pq/mis/output/report/EIBDRBDP/EIBDRB01@1226.TXT
+  Not found (nothing to delete): /host_pq/mis/output/report/EIBDRBDP/EIBDRB2A@101226.TXT
+  Not found (nothing to delete): /host_pq/mis/output/report/EIBDRBDP/EIBDRB2B@101226.TXT
+28	    import EIBDRB01  # noqa: F401,E402
+Step 1: Deriving report date...
+  Report date : 10/12/26
+  Year/Mon/Day: 2026/12/10
 
-Total time elapsed : 00:00:12
-Program end : 2026/12/10 08:13:45
+Step 2: Resolving DEPO (FCY FD) / WALK (Walker) file names...
+  FCY (DEPO.FD)     : fcyfd261210.sas7bdat
+  WK  (WALK.WKDTL)  : wkdtl261210.sas7bdat
+
+Step 4: Building FCY (FD) dataset...
+  [FCY] Converting fcyfd261210.sas7bdat -> temporary parquet ...
+  [FCY] Done - 51,224 rows.
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIBDRBDP.py", line 74, in <module>
+    import EIBDRB01  # noqa: F401,E402
+  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 296, in <module>
+    fcy = fcy_raw.with_columns([
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/dataframe/frame.py", line 9141, in with_columns
+    return self.lazy().with_columns(*exprs, **named_exprs).collect(_eager=True)
+  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/lazyframe/frame.py", line 2032, in collect
+    return wrap_df(ldf.collect(callback))
+polars.exceptions.SchemaError: expected output type 'Date', got 'Float64'; set `return_dtype` to the proper datatype
