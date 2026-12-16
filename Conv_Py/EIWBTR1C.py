@@ -78,6 +78,7 @@ GRAND TOTAL page) IS implemented, since it is a structural part of the
 TABULATE table definition, not a display nicety.
 """
 
+import calendar
 import gc
 import sys
 from pathlib import Path
@@ -107,6 +108,15 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # Batch-date control file (SOURCE_SYSTEM_CD = 'SAS' drives the report date)
 CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
 BATCH_SOURCE   = "SAS"
+
+PROGRAM_NAME   = "EIWBTR1C"
+
+# ----------------------------------------------------------------------------
+# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
+#   ONLY(022) LAST(001) DAY(DAY) MONTH  -> 22nd and last day of every month
+# ----------------------------------------------------------------------------
+SCHEDULED_DAYS   = {22}
+RUN_ON_MONTH_END = True
 
 # SFTP control file and DRR target (ask.py FTPBTR1C)
 SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
@@ -150,6 +160,18 @@ def get_batch_date(source_system_cd: str) -> date:
     return pd.Timestamp(hit.iloc[0]).date()
 
 
+# ============================================================================
+# HELPER: SCHEDULE CHECK (report-date driven)
+# ============================================================================
+def is_scheduled_run(report_date: date) -> bool:
+    """True on the 22nd (week 3) and on the last day of the month (week 4)."""
+    last_day = calendar.monthrange(report_date.year, report_date.month)[1]
+    return (
+        report_date.day in SCHEDULED_DAYS
+        or (RUN_ON_MONTH_END and report_date.day == last_day)
+    )
+
+    
 def get_sftp_info(host_desc: str):
     """Read one SFTP configuration row from ctl_dwh_sftp_info.sas7bdat."""
     if not SFTP_CONTROL_FILE.exists():
@@ -189,6 +211,11 @@ def get_sftp_info(host_desc: str):
 print("Step 1: Deriving report date...")
 
 reptdate = get_batch_date(BATCH_SOURCE)       # SOURCE_SYSTEM_CD = 'SAS'
+
+if not is_scheduled_run(reptdate):
+    print(f"{PROGRAM_NAME}: report date {reptdate:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    sys.exit(0)
 
 REPTYEAR = reptdate.strftime("%y")            # PUT(REPTDATE,YEAR2.)
 REPTMON  = reptdate.strftime("%m")            # PUT(MONTH(REPTDATE),Z2.)
@@ -479,7 +506,7 @@ btmast_raw = con.execute(f"""
 con.close()
 
 btradm = (
-    btmast_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first")
+    btmast_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first", maintain_order=True)
 )
 print(f"  BTRADM rows (deduped): {len(btradm):,}")
 
@@ -510,7 +537,7 @@ collater_raw = con.execute(f"""
 """).pl()
 con.close()
 
-btcoll = collater_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first")
+btcoll = collater_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first", maintain_order=True)
 print(f"  BTCOLL rows (deduped): {len(btcoll):,}")
 
 _TMP.cleanup()
