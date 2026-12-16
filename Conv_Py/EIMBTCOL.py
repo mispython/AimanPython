@@ -72,7 +72,9 @@ columns using the program's own COMMA20.2 / RISK. formats, dashed
 SUMBY subtotal lines, and PAGEBY-driven page breaks with title repeats.
 """
 
+import calendar
 import gc
+import sys
 from pathlib import Path
 from datetime import date
 
@@ -96,6 +98,15 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # Batch-date control file (SOURCE_SYSTEM_CD = 'SAS' drives the report date)
 CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
 BATCH_SOURCE   = "SAS"
+
+PROGRAM_NAME   = "EIMBTCOL"
+
+# ----------------------------------------------------------------------------
+# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
+#   ONLY(022) LAST(001) DAY(DAY) MONTH  -> 22nd and last day of every month
+# ----------------------------------------------------------------------------
+SCHEDULED_DAYS   = {22}
+RUN_ON_MONTH_END = True
 
 # Base folder for the temporary Parquet files (None = system temp).
 # Set a path here if the default temp area is too small.
@@ -138,11 +149,28 @@ def get_batch_date(source_system_cd: str) -> date:
 
 
 # ============================================================================
+# HELPER: SCHEDULE CHECK (report-date driven)
+# ============================================================================
+def is_scheduled_run(report_date: date) -> bool:
+    """True on the 22nd (week 3) and on the last day of the month (week 4)."""
+    last_day = calendar.monthrange(report_date.year, report_date.month)[1]
+    return (
+        report_date.day in SCHEDULED_DAYS
+        or (RUN_ON_MONTH_END and report_date.day == last_day)
+    )
+
+
+# ============================================================================
 # STEP 1: REPORT DATE
 # ============================================================================
 print("Step 1: Deriving report date...")
 
 reptdate = get_batch_date(BATCH_SOURCE)       # SOURCE_SYSTEM_CD = 'SAS'
+
+if not is_scheduled_run(reptdate):
+    print(f"{PROGRAM_NAME}: report date {reptdate:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    sys.exit(0)
 
 _day = reptdate.day
 # SELECT(DAY(REPTDATE)):
@@ -322,7 +350,7 @@ btmast_raw = con.execute(f"""
 """).pl()
 con.close()
 
-btrade_dedup = btmast_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first")
+btrade_dedup = btmast_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first", maintain_order=True)
 print(f"  BTRADE rows (deduped): {len(btrade_dedup):,}")
 
 # ============================================================================
@@ -344,7 +372,7 @@ collater_raw = con.execute(f"""
 """).pl()
 con.close()
 
-btcoll = collater_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first")
+btcoll = collater_raw.sort("ACCTNO").unique(subset=["ACCTNO"], keep="first", maintain_order=True)
 print(f"  BTCOLL rows (deduped): {len(btcoll):,}")
 
 _TMP.cleanup()
