@@ -1,42 +1,52 @@
-PuTTY-User-Key-File-2: ssh-rsa
-Encryption: none
-Comment: rsa-key-20240130
-Public-Lines: 6
-AAAAB3NzaC1yc2EAAAABJQAAAQEA09iEcKF8uET0aP36uWPJv2zvU7c3f3kFl+tT
-3XXcdCGk+hjWZhbKFSSTRbKVX6O61zJF7LDkAPuEbJcPckpu35Qfzrv35HfRPn8/
-vqEOuFVAfrKCfTctElZFvcL6VEqxMFpYCmiFM3p9AkhkNknzficmno9Y5XZhnqKP
-UEN1tgRqARbq+JLpUcLFNwEFnCDG/k6bNvkSA3rEc8TppaxiNQzYU9Lgw7mAoc12
-XkhvaIcwCOuXuo2UiPBrz0+c0burIobdpnUddeOMak//AgOUmlInf+08ZSXcrMQ+
-I12rR7KIv/kJ9Bz7o6tfXN0AOBS/v9lYA9Z76u7YSGMHXfJ9Ow==
-Private-Lines: 14
-AAABAQCxfg4ZLVqoOcXbbQJ/pqIc7JEqdulPIDUeazhtcJYcHDBHKZEJbQotY9VW
-EiofsrFMhBESarExQW7zMnS5s/wHbkQpwBTiA4XMlCCmop2hXC8eCy8O9uCS0qki
-cu1pN6k2WYgIuG+Z1VP6/mHMntLtJ7iSr3P+hcdpPBc1aPPrhaCLgkCf0y2lVFsk
-2ineKrq5Xhy6nJGXLz5Bm8THREDqrmWQwWlPi+VTPbZmPvVgLfNibzcYn/877muy
-bUKjQzohI2jR/RSZWyvcTMtAueC9rxEOMtEPQU6eCoXxISXju/fmoJPextqz8Vfg
-WfrMhU+dIWN0UWSPPnmGe9jvUDglAAAAgQD+/8s5f12X64OWrrp9zcpC5lIeAEzP
-WDj4Cuxhdx3NfyFy1hWq0Xr6Hn505zvr5V1nUX22ZLc8PWiPjj86zOW6B8NLNF8Y
-+u9n8u1pNv9M/DJ0Y7P1oBYw6Dote97y8oKPPPNHUjmfMvaeMfkFc/QjWCr6IpnH
-SWgpu/7dKpAS/QAAAIEA1K1dpmfebX/iwb9jLItdUqYYjHj5pWpsghqJ+Cfyy1vA
-aCOMCtVdvx/01S6P0kHqrnu/2WG8isHvbDqN+bWWOByAiPNTTv2435m8mvFgO2Dj
-ZPKAwNwk0hAq7Ki6QMmBLHgECeJQ24lraMyJGb+Bf3JU97E+p/aOsiWvUJGfkpcA
-AACAW0BxtMaeb8UY+hpJ8H2wEDW1/AAhOqWIjgKkQOQgmA5UBOHu7MD1buj+YUEh
-QxFrtXNBvTIEBVAn0xY3w2T+ayipZOE30NnGWktjLnv+ERqZfTeLyEgetMedWXK1
-cqWSxd5cEY2HV2gwdVFf1QcNgSbM7WImYElfu1u8gxSRSmM=
-Private-MAC: 4b10b88bfaadb3289f3f67ad5f828168f2e0a619
+Program start : 2026/12/16 08:11:25
+
+1	"""
+2	import sys
+3	import tempfile
+4	from datetime import date, timedelta
+5	from pathlib import Path
+6	import duckdb
+7	import pandas as pd
+8	import paramiko
+9	import polars as pl
+10	import pyarrow as pa
+11	import pyarrow.parquet as pq
+12	from DALWPBBD import build_savg_curn_dept
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIIWREXL.py", line 38, in <module>
+    from DALWPBBD import build_savg_curn_dept
+ImportError: cannot import name 'build_savg_curn_dept' from 'DALWPBBD' (/sas/pythonITD/mis/Job/DALWPBBD.py)
+
+Total time elapsed : 00:00:04
+Program end : 2026/12/16 08:11:30
 
 
 
 
 
-(virt_edw_dev) [sas_edw_dev@svdwh004 Data_Warehouse]$ pip show paramiko
-Name: paramiko
-Version: 3.5.1
-Summary: SSH2 protocol library
-Home-page: https://paramiko.org
-Author: Jeff Forcier
-Author-email: jeff@bitprophet.org
-License: LGPL
-Location: /sas/python/virt_edw_dev/lib/python3.9/site-packages
-Requires: bcrypt, cryptography, pynacl
-Required-by: sshtunnel
+---------------------------
+
+Program start : 2026/12/16 08:34:14
+
+1	"""
+2	import sys
+3	import tempfile
+4	from datetime import date, timedelta
+5	from pathlib import Path
+6	import duckdb
+7	import pandas as pd
+8	import paramiko
+9	import polars as pl
+10	import pyarrow as pa
+11	import pyarrow.parquet as pq
+12	from DALWPBBD import build_savg_curn_dept
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIIWREXL.py", line 38, in <module>
+    from DALWPBBD import build_savg_curn_dept
+  File "/sas/pythonITD/mis/Job/DALWPBBD.py", line 60
+    """
+       ^
+SyntaxError: (unicode error) 'utf-8' codec can't decode byte 0x97 in position 127: invalid start byte
+
+Total time elapsed : 00:00:05
+Program end : 2026/12/16 08:34:19
