@@ -93,7 +93,7 @@ CTL_BATCH_DTTM   = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
 CTL_SFTP_INFO    = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
 SOURCE_SYSTEM_CD = "SAS"
 
-INPUT_CARD_DIR = Path("/")     # Kena konfemkan dulu dengan adli
+INPUT_CARD_DIR = Path("/dwh/rs_cis")
 CIS_DIR        = Path("/dwh/rs_cis")
 MNICOL_DIR     = Path("/sas/ln/mart/enrichment")
 
@@ -106,8 +106,7 @@ WORK_DIR.mkdir(parents=True, exist_ok=True)
 # -> output filenames carry no date.
 SFTP_OUTPUT_FILE = OUTPUT_DIR / "EIBWDLPS_SFTP.txt"
 
-# Kena konfemkan dulu dengan adli
-# SFTP target (ask.py / COZ#DLP3): DLP server
+# SFTP target (COZ#DLP3): DLP server
 DLP_HOST_DESC  = "DLP Server"   # must equal the HOST_DESC row in ctl_dwh_sftp_info
 DLP_REMOTE_DIR = ""             # "" = remote login directory
 
@@ -191,8 +190,8 @@ NOWK     = str(int(WK))              # week digit used in the CIS file names
 # INPUT FILE PATHS
 # ----------------------------------------------------------------------------
 # CARD.UNICARD&REPTYEAR&REPTMON&NOWK
-CARD_MEMBER = f"UNICARD{REPTYEAR}{REPTMON}{WK}"
 # CARD_MEMBER = f"UNICARD260903"
+CARD_MEMBER = f"unicard{REPTYEAR}{REPTMON}{WK}"
 INPUT_CARD_FILE = INPUT_CARD_DIR / f"{CARD_MEMBER.lower()}.sas7bdat"
 
 INPUT_CISD_FILE    = CIS_DIR / f"cisr1ca{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
@@ -784,7 +783,7 @@ for ln in sftp_lines:
 con.close()
 DB_FILE.unlink(missing_ok=True)
 
-# SFTP the DLP extract members to the DLP server (JCL SFTPDLPS / ask.py)
+# SFTP the DLP extract members to the DLP server (JCL SFTPDLPS)
 if upload_files:
     print("\nUploading extract files to DLP server via SFTP...")
     sftp_upload_to_dlp(upload_files)
