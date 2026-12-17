@@ -18,7 +18,8 @@ caught here and results in a non-zero (RC=4) process exit.
 import gc
 import sys
 import tempfile
-from datetime import date, datetime
+import calendar
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -38,7 +39,9 @@ BATCH_SOURCE = "SAS"    # SOURCE_SYSTEM_CD used for the report date
 # Production Path
 INPUT_DEPOSIT_INTG_DIR = Path("/sas/deposit/dwh/integration")
 INPUT_DEPOSIT_ENRH_DIR = Path("/sas/deposit/dwh/enrichment")
-INPUT_LNCOMM_DIR       = Path("/sas/ln/dwh/enrichment")
+# INPUT_LNCOMM_DIR       = Path("/sas/ln/dwh/enrichment")
+INPUT_LNNOTE_DIR       = Path("/sas/ln/dwh/enrichment")   # LN_ENRH library (ENRH_LN_NOTE_D&REPTDAY)
+INPUT_LNSTG_DIR        = Path("/sas/ln/dwh/staging")      # STG library (STG_LN_COMTFILE)
 INPUT_LOAN_DIR         = Path("/dwh/dwh_m/tempsource/ln")
 INPUT_KAPITI_DIR       = Path("/exdwh/host/kapiti")
 # INPUT_CISDP_DIR        = Path("/sas/cis/mart/enrichment")    # CISDP DD (SAP.PBB.CRM.CISBEXT)
@@ -79,7 +82,9 @@ CONVERSIONS = [
     ("CURRENT",  True),
     ("CISDP_SA", False),   # CISBEXT part 1 (savings/current) -- combined with CISDP_FD
     ("CISDP_FD", False),   # CISBEXT part 2 (fixed deposit)   -- combined with CISDP_SA
-    ("LNCOMM",   True),
+    # ("LNCOMM",   True),
+    ("LNNOTE",     True),    # ENRH_LN_NOTE: ENTITY_CD NE 'PIBB' applied while converting
+    ("LNCOMTFILE", False),   # STG_LN_COMTFILE: no ENTITY_CD column
     ("K1TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
     ("K3TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
 ]
@@ -109,10 +114,37 @@ def get_batch_date_dwh(source_system_cd: str) -> str:
     return batch_dttm.strftime("%Y-%m-%d %H:%M:%S")
 
 
+# def get_report_date() -> date:
+#     """REPTDATE equivalent, taken from the batch control file."""
+#     batch_dt = datetime.strptime(get_batch_date_dwh(BATCH_SOURCE), "%Y-%m-%d %H:%M:%S")
+#     return batch_dt.date()
 def get_report_date() -> date:
-    """REPTDATE equivalent, taken from the batch control file."""
+    """REPTDATE equivalent, derived from the batch control file date.
+
+    The batch date lags the actual report date, so it is mapped by date range
+    (not by an exact day) to the report date that the weekly datasets are keyed to:
+      - day 1 to 7                  -> NOWK 4: last day of the previous month
+      - day 8 to 14                 -> NOWK 1: 8th of the same month
+      - day 15 to 21                -> NOWK 2: 15th of the same month
+      - day 22 to before month end  -> NOWK 3: 22nd of the same month
+      - last day of the month       -> NOWK 4: the batch date itself
+    The returned date drives NOWK, the dated input files, the report title date
+    and the output filename.
+    """
     batch_dt = datetime.strptime(get_batch_date_dwh(BATCH_SOURCE), "%Y-%m-%d %H:%M:%S")
-    return batch_dt.date()
+    batch_date = batch_dt.date()
+    last_day = calendar.monthrange(batch_date.year, batch_date.month)[1]
+
+    if batch_date.day <= 7:
+        # Day before the 1st = last day of the previous month (also handles January).
+        return batch_date.replace(day=1) - timedelta(days=1)
+    if batch_date.day == last_day:
+        return batch_date
+    if batch_date.day <= 14:
+        return batch_date.replace(day=8)
+    if batch_date.day <= 21:
+        return batch_date.replace(day=15)
+    return batch_date.replace(day=22)
 
 
 # ============================================================
@@ -136,7 +168,9 @@ def resolve_inputs(reptdate: date) -> dict:
         "SAVING":  INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_saving_d{reptday}.sas7bdat",
         "CISDP_SA":   INPUT_CISDP_DIR / f"cisr1sa{reptmon}{nowk}{reptyy}.sas7bdat",
         "CISDP_FD":   INPUT_CISDP_DIR / f"cisr1fd{reptmon}{nowk}{reptyy}.sas7bdat",
-        "LNCOMM":  INPUT_LNCOMM_DIR / f"enrh_ln_comm_d{reptday}.sas7bdat",
+        # "LNCOMM":  INPUT_LNCOMM_DIR / f"enrh_ln_comm_d{reptday}.sas7bdat",
+        "LNNOTE":     INPUT_LNNOTE_DIR / f"enrh_ln_note_d{reptday}.sas7bdat",
+        "LNCOMTFILE": INPUT_LNSTG_DIR / "stg_ln_comtfile.sas7bdat",
         "LOAN":    INPUT_LOAN_DIR / f"loan{reptmon}{nowk}.sas7bdat",
         # k1_sas / k3_sas : BNMK.K1TBL&REPTMON&NOWK / BNMK.K3TBL&REPTMON&NOWK
         "K1TBL":   INPUT_KAPITI_DIR / f"k1tbl{reptmon}{nowk}.sas7bdat",
@@ -267,6 +301,45 @@ def build_cisdp_parquet(cisdp_sa_parquet: Path, cisdp_fd_parquet: Path,
 
 
 # ============================================================
+# LNCOMM: BUILD FROM LN_NOTE (PBB) + LN_COMTFILE
+# ============================================================
+def build_lncomm_parquet(lnnote_parquet: Path, comtfile_parquet: Path,
+                         out_parquet: Path) -> None:
+    """LNCOMM equivalent. enrh_ln_comm has no ENTITY_CD, so LNCOMM is built as:
+      LNNOTE  : ln_note (PIBB already excluded during conversion), ACCTNO/COMMNO,
+                NODUPKEY by ACCTNO COMMNO (SELECT DISTINCT).
+      LNCOMM  : ln_comtfile, ACCTNO/COMMNO/CUSEDAMT.
+      MERGE   : keep an LNCOMM row when it matches LNNOTE (A AND B), or when it has
+                no match and ACCTNO is in 2000000000-2899999999 or
+                8000000000-8899999999 (A AND NOT B). Rows only in LNNOTE are dropped.
+    """
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT c.ACCTNO, c.COMMNO, c.CUSEDAMT
+                FROM (
+                    SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
+                           CAST(COMMNO   AS INTEGER) AS COMMNO,
+                           CAST(CUSEDAMT AS DOUBLE)  AS CUSEDAMT
+                    FROM read_parquet('{comtfile_parquet.as_posix()}')
+                ) AS c
+                LEFT JOIN (
+                    SELECT DISTINCT CAST(ACCTNO AS BIGINT)  AS ACCTNO,
+                                    CAST(COMMNO AS INTEGER) AS COMMNO
+                    FROM read_parquet('{lnnote_parquet.as_posix()}')
+                ) AS n
+                  ON c.ACCTNO = n.ACCTNO AND c.COMMNO = n.COMMNO
+                WHERE n.ACCTNO IS NOT NULL
+                   OR c.ACCTNO BETWEEN 2000000000 AND 2899999999
+                   OR c.ACCTNO BETWEEN 8000000000 AND 8899999999
+            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
+
+
+# ============================================================
 # MAIN
 # ============================================================
 def main() -> int:
@@ -297,6 +370,10 @@ def main() -> int:
             cisdp_all = tmp_dir / "cisdp.parquet"
             build_cisdp_parquet(parquet["CISDP_SA"], parquet["CISDP_FD"], cisdp_all)
 
+            # LNCOMM = ln_comtfile restricted via ln_note (PBB), per ENTITY_CD rule
+            lncomm_pbb = tmp_dir / "lncomm.parquet"
+            build_lncomm_parquet(parquet["LNNOTE"], parquet["LNCOMTFILE"], lncomm_pbb)
+
             # %INC PGM(DALWPBBD);
             bnm_savg, bnm_curn, _bnm_dept = DALWPBBD.build_savg_curn_dept(
                 saving_cache=parquet["SAVING"],
@@ -310,7 +387,8 @@ def main() -> int:
                 loan_cache=parquet["LOAN"],
                 fd_cache=fd_pbb,
                 current_cache=parquet["CURRENT"],
-                lncomm_cache=parquet["LNCOMM"],
+                # lncomm_cache=parquet["LNCOMM"],
+                lncomm_cache=lncomm_pbb,
                 k1_cache=parquet["K1TBL"],
                 k3_cache=parquet["K3TBL"],
                 bnm_savg=bnm_savg,
