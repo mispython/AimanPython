@@ -1,29 +1,232 @@
-from datetime import date, timedelta
+import pyreadstat
 
 
 
 
-# Batch date (control file) is one week ahead of the dataset to read.
-# _data_date is the as-at date of the dataset being read:
-#   batch day 1-8   -> previous month-end dataset (NOWK = 4, as at last day of previous month)
-#   batch day 9-15  -> week 1 dataset, as at the 8th of the current month
-#   batch day 16-22 -> week 2 dataset, as at the 15th of the current month
-#   batch day 23+   -> week 3 dataset, as at the 22nd of the current month
-_day = reptdate.day
-if 1 <= _day <= 8:
-    WK = "04"
-    _data_date = reptdate.replace(day=1) - timedelta(days=1)
-elif 9 <= _day <= 15:
-    WK = "01"
-    _data_date = reptdate.replace(day=8)
-elif 16 <= _day <= 22:
-    WK = "02"
-    _data_date = reptdate.replace(day=15)
-else:
-    WK = "03"
-    _data_date = reptdate.replace(day=22)
+CHUNK_ROWS = 2_000_000   # pyreadstat re-positions per chunk, so fewer/larger chunks are faster
 
-REPTYEAR = _data_date.strftime("%y")   # year of the dataset
-REPTMON  = _data_date.strftime("%m")   # month of the dataset
-REPTDAY  = _data_date.strftime("%d")   # as-at day of the dataset (used by collater / icollater daily files)
-NOWK     = str(int(WK))                # week digit used in the CIS file names
+# (input tag, exclude ENTITY_CD = 'PIBB' while converting)
+CONVERSIONS = [
+    ("LOAN",     True),
+    ("MAIN_FD",  False),   # carries ENTITY_CD + ACCTNO; used only to filter FD
+    ("FD",       False),   # filtered through MAIN_FD by ACCT_NUM = ACCTNO
+    ("SAVING",   True),
+    ("CURRENT",  True),
+    ("CISDP_SA", False),   # CISBEXT part 1 (savings/current) -- combined with CISDP_FD
+    ("CISDP_FD", False),   # CISBEXT part 2 (fixed deposit)   -- combined with CISDP_SA
+    # ("LNCOMM",   True),
+    ("LNNOTE",     True),    # ENRH_LN_NOTE: ENTITY_CD NE 'PIBB' applied while converting
+    ("LNCOMTFILE", False),   # STG_LN_COMTFILE: no ENTITY_CD column
+    ("K1TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
+    ("K3TBL",    False),   # KAPITI (BNMK) -- no ENTITY_CD filter
+]
+
+# Columns physically read from each file (None = read every column of the file).
+# SAVING / CURRENT are read in full because DALWPBBD.py decides which columns it uses.
+READ_COLUMNS = {
+    "LOAN":       ["ACCTNO", "NOTENO", "AMTIND", "PAIDIND", "PRODCD", "PRODUCT", "CUSTCD",
+                   "ACCTYPE", "BALANCE", "COMMNO", "APPRLIM2", "BLDATE", "EXPRDATE",
+                   "PAYFREQ", "ISSDTE", "PAYAMT", "LOANSTAT", "UNDRAWN", "APPRDATE",
+                   "ENTITY_CD"],
+    "MAIN_FD":    ["ACCTNO", "ENTITY_CD"],
+    "FD":         ["ACCT_NUM", "INT_PLAN", "CURR_BAL", "CUSTOMER_CD", "MATURE_DT", "OPEN_IND"],
+    "SAVING":     None,
+    "CURRENT":    None,
+    "CISDP_SA":   ["ACCTNO", "CUSTNO"],
+    "CISDP_FD":   ["ACCTNO", "CUSTNO"],
+    "LNNOTE":     ["ACCTNO", "COMMNO", "ENTITY_CD"],
+    "LNCOMTFILE": ["ACCTNO", "COMMNO", "CUSEDAMT"],
+    "K1TBL":      None,
+    "K3TBL":      None,
+}
+
+# Columns this job itself needs from the files that are read in full (checked up front).
+REQUIRED_WHEN_READ_ALL = {
+    "SAVING":  ["ENTITY_CD"],
+    "CURRENT": ["ENTITY_CD", "PRODUCT", "CUSTCODE", "CURBAL"],
+    "K1TBL":   ["GWAB", "GWOCY", "GWCCY", "GWMVT", "GWMVTS", "GWDLP", "GWCTP",
+                "GWSHN", "GWACT", "GWMDT", "GWBALC"],
+    "K3TBL":   ["UTREF", "UTSTY", "UTCCY", "UTAMOC", "UTDPF", "UTDLP", "UTAICT",
+                "UTCTP", "UTCUS", "UTCLC", "MATDT"],
+}
+
+
+
+
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
+                   exclude_pibb: bool = False, columns=None) -> None:
+    """Convert a .sas7bdat to Parquet in streaming chunks using pyreadstat (only
+    *columns* are read when given). When exclude_pibb is True, rows with
+    ENTITY_CD = 'PIBB' are dropped (missing ENTITY_CD is kept, matching SAS
+    missing ^= 'PIBB')."""
+    print(f"  [{tag}] Converting {sas_path.name} -> {parquet_path.name} ...")
+    writer = None
+    schema = None
+    total = 0
+
+    try:
+        chunks = pyreadstat.read_file_in_chunks(
+            pyreadstat.read_sas7bdat,
+            str(sas_path),
+            chunksize=CHUNK_ROWS,
+            encoding="latin1",
+            usecols=columns,
+        )
+        for chunk, _meta in chunks:
+            if exclude_pibb:
+                entity = chunk["ENTITY_CD"].fillna("").astype(str).str.strip()
+                chunk = chunk[entity != "PIBB"]
+
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+
+            if schema is None:
+                # Lock schema on first chunk, but never lock in a 'null' type
+                # inferred from a chunk that happened to be blank for a text column.
+                fields = [
+                    pa.field(f.name, pa.string()) if pa.types.is_null(f.type) else f
+                    for f in table.schema
+                ]
+                schema = pa.schema(fields)
+                table = table.cast(schema, safe=False)
+                writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
+            else:
+                arrays = []
+                for field in schema:
+                    col = table.column(field.name)
+                    if col.type != field.type:
+                        try:
+                            col = col.cast(field.type, safe=False)
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"[{tag}] Cannot cast '{field.name}' from {col.type} "
+                                f"to {field.type}: {exc}"
+                            ) from exc
+                    arrays.append(col)
+                table = pa.Table.from_arrays(arrays, schema=schema)
+
+            writer.write_table(table)
+            total += len(chunk)
+            del chunk, table
+            gc.collect()
+    finally:
+        if writer is not None:
+            writer.close()
+
+    print(f"  [{tag}] Done - {total:,} rows kept.")
+
+
+
+
+# ============================================================
+# COLUMN PRE-CHECK (reads file headers only -- seconds, not hours)
+# ============================================================
+def check_input_columns(inputs: dict) -> None:
+    """Fail fast, before any conversion starts, if an input file lacks a column
+    this job needs."""
+    problems = []
+    for tag, path in inputs.items():
+        _df, meta = pyreadstat.read_sas7bdat(str(path), metadataonly=True, encoding="latin1")
+        present = set(meta.column_names)
+        needed = READ_COLUMNS[tag] or REQUIRED_WHEN_READ_ALL[tag]
+        missing = [c for c in needed if c not in present]
+        if missing:
+            problems.append(f"{tag} ({path.name}): missing columns {missing}")
+    if problems:
+        raise KeyError("Input column check failed:\n  " + "\n  ".join(problems))
+    print("  Input column check passed.")
+
+
+
+
+def build_pbb_fd_parquet(main_fd_parquet: Path, fd_parquet: Path, out_parquet: Path) -> None:
+    """FD (fixed deposit certificate) has no usable ENTITY_CD here, so ENTITY_CD is
+    looked up from MAIN_FD by account number (FD column ACCT_NUM = MAIN_FD column
+    ACCTNO). MAIN_FD is collapsed to one row per ACCTNO first so the join can never
+    multiply FD rows. Only FD rows whose account is found in MAIN_FD and is not a
+    PIBB account are written."""
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT f.*
+                FROM read_parquet('{fd_parquet.as_posix()}') AS f
+                INNER JOIN (
+                    SELECT CAST(ACCTNO AS BIGINT) AS ACCTNO,
+                           MAX(CASE WHEN TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) = 'PIBB'
+                                    THEN 1 ELSE 0 END) AS IS_PIBB
+                    FROM read_parquet('{main_fd_parquet.as_posix()}')
+                    GROUP BY CAST(ACCTNO AS BIGINT)
+                ) AS m
+                  ON CAST(f.ACCT_NUM AS BIGINT) = m.ACCTNO
+                WHERE m.IS_PIBB = 0
+            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
+        """)
+    finally:
+        con.close()
+
+
+
+
+def main() -> int:
+    print("EIBMLIQI: Starting Islamic New Liquidity Framework job stream...")
+    try:
+        reptdate = get_report_date()
+        print(f"  Report date : {reptdate}")
+
+        inputs = resolve_inputs(reptdate)
+        check_input_columns(inputs)
+        output_file = OUTPUT_DIR / f"LIQP_ISLM_{reptdate:%d%m%y}.txt"
+        print(f"  Output file : {output_file}")
+
+        # Temporary Parquet files live only inside this block and are removed
+        # automatically after DALWPBBD / EIBMRLFI / KALMLIQI have finished.
+        with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+            tmp_dir = Path(tmp)
+
+            print("\nConverting input SAS datasets to temporary Parquet (once each)...")
+            parquet = {}
+            for tag, exclude_pibb in CONVERSIONS:
+                parquet[tag] = tmp_dir / f"{tag.lower()}.parquet"
+                sas_to_parquet(inputs[tag], parquet[tag], tag, exclude_pibb, READ_COLUMNS[tag])
+
+            fd_pbb = tmp_dir / "fd_pbb.parquet"
+            build_pbb_fd_parquet(parquet["MAIN_FD"], parquet["FD"], fd_pbb)
+
+            # CISDP (SAP.PBB.CRM.CISBEXT) = cisr1sa + cisr1fd combined
+            cisdp_all = tmp_dir / "cisdp.parquet"
+            build_cisdp_parquet(parquet["CISDP_SA"], parquet["CISDP_FD"], cisdp_all)
+
+            # LNCOMM = ln_comtfile restricted via ln_note (PBB), per ENTITY_CD rule
+            lncomm_pbb = tmp_dir / "lncomm.parquet"
+            build_lncomm_parquet(parquet["LNNOTE"], parquet["LNCOMTFILE"], lncomm_pbb)
+
+            # %INC PGM(DALWPBBD);
+            bnm_savg, bnm_curn, _bnm_dept = DALWPBBD.build_savg_curn_dept(
+                saving_cache=parquet["SAVING"],
+                current_cache=parquet["CURRENT"],
+                cisdp_cache=cisdp_all,
+            )
+
+            # %INC PGM(EIBMRLFI);  (drives KALMLIQI)
+            EIBMRLFI.main(
+                reptdate=reptdate,
+                loan_cache=parquet["LOAN"],
+                fd_cache=fd_pbb,
+                current_cache=parquet["CURRENT"],
+                # lncomm_cache=parquet["LNCOMM"],
+                lncomm_cache=lncomm_pbb,
+                k1_cache=parquet["K1TBL"],
+                k3_cache=parquet["K3TBL"],
+                bnm_savg=bnm_savg,
+                bnm_curn=bnm_curn,
+                output_file=output_file,
+            )
+    except Exception as exc:
+        print(f"EIBMLIQI: job failed - {exc}")
+        return 4
+    print("EIBMLIQI: Job completed successfully.")
+    return 0
+
+
+
+
