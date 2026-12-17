@@ -1,87 +1,21 @@
+PUBLIC BANK BERHAD
+NEW LIQUIDITY FRAMEWORK (ISLAMIC) AS AT 09/09/26
 
-#!/usr/bin/env python3
+  Obs BNMCODE                   AMOUNT            AMTUSD            AMTSGD
 
-import pandas as pd
-from pathlib import Path
-
-# ============================================================
-# INPUT PATHS
-# ============================================================
-
-DATASETS = {
-    "MAIN_FD (INTG)": Path(
-        "/sas/deposit/dwh/integration/intg_dp_acct_fd_d15.sas7bdat"
-    ),
-
-    "FD (ENRH)": Path(
-        "/sas/deposit/dwh/enrichment/enrh_dp_fd_cert_d15.sas7bdat"
-    ),
-
-    "CURRENT (INTG)": Path(
-        "/sas/deposit/dwh/integration/intg_dp_acct_current_d15.sas7bdat"
-    ),
-
-    "SAVING (INTG)": Path(
-        "/sas/deposit/dwh/integration/intg_dp_acct_saving_d15.sas7bdat"
-    ),
-
-    "LNNOTE (ENRH)": Path(
-        "/sas/ln/dwh/enrichment/enrh_ln_note_d15.sas7bdat"
-    ),
-}
-
-# ============================================================
-# READ DATASET COLUMNS
-# ============================================================
-
-def main():
-
-    print("=" * 80)
-    print("EIBMLIQI - ENRH & INTG DATASET COLUMN INVENTORY")
-    print("=" * 80)
-
-    for name, file_path in DATASETS.items():
-
-        print(f"\n{'=' * 80}")
-        print(f"Dataset : {name}")
-        print(f"File    : {file_path}")
-        print("=" * 80)
-
-        if not file_path.exists():
-            print("[ERROR] File not found.")
-            continue
-
-        try:
-            reader = pd.read_sas(
-                file_path,
-                format="sas7bdat",
-                encoding="latin1",
-                chunksize=1
-            )
-
-            chunk = next(reader, None)
-
-            if chunk is None:
-                print("[WARNING] Dataset is empty.")
-                continue
-
-            columns = chunk.columns.tolist()
-
-            print(f"Total columns: {len(columns)}\n")
-
-            for position, column in enumerate(columns, start=1):
-                print(f"{position:03d}. {column}")
-
-            del chunk
-            reader.close()
-
-        except Exception as e:
-            print(f"[ERROR] Unable to read dataset: {e}")
-
-    print("\n" + "=" * 80)
-    print("COLUMN INVENTORY COMPLETED")
-    print("=" * 80)
-
-
-if __name__ == "__main__":
-    main()
+    1 9363100020000Y    600,811,491.62              0.00              0.00
+    2 9363100030000Y    192,224,953.72              0.00              0.00
+    3 9363100050000Y  3,204,381,310.35              0.00              0.00
+    4 9363100060000Y 14,733,479,839.31              0.00              0.00
+    5 9363400050000Y    145,051,632.51              0.00              0.00
+    6 9363400060000Y    915,498,992.89              0.00              0.00
+    7 9363600050000Y    260,000,000.00              0.00              0.00
+    8 9363600060000Y  1,589,936,692.02              0.00              0.00
+    9 9563100020000Y    600,811,491.62              0.00              0.00
+   10 9563100030000Y    192,224,953.72              0.00              0.00
+   11 9563100050000Y  3,204,381,310.35              0.00              0.00
+   12 9563100060000Y 14,733,479,839.31              0.00              0.00
+   13 9563400050000Y    145,051,632.51              0.00              0.00
+   14 9563400060000Y    915,498,992.89              0.00              0.00
+   15 9563600050000Y    260,000,000.00              0.00              0.00
+   16 9563600060000Y  1,589,936,692.02              0.00              0.00
