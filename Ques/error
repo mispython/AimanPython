@@ -1,5 +1,99 @@
 EIBMLIQI: Starting Islamic New Liquidity Framework job stream...
   Report date : 2026-12-15
+  Input column check passed.
+  Output file : /host_pq/mis/output/report/EIBMLIQI/LIQP_ISLM_151226.txt
+
+Converting input SAS datasets to temporary Parquet (once each)...
+  [LOAN] Converting loan122.sas7bdat -> loan.parquet ...
+  [LOAN] Done - 2,033,629 rows kept.
+  [MAIN_FD] Converting intg_dp_acct_fd_d15.sas7bdat -> main_fd.parquet ...
+  [MAIN_FD] Done - 1,871,564 rows kept.
+  [FD] Converting enrh_dp_fd_cert_d15.sas7bdat -> fd.parquet ...
+  [FD] Done - 3,163,930 rows kept.
+  [SAVING] Converting intg_dp_acct_saving_d15.sas7bdat -> saving.parquet ...
+  [SAVING] Done - 4,372,194 rows kept.
+  [CURRENT] Converting intg_dp_acct_current_d15.sas7bdat -> current.parquet ...
+  [CURRENT] Done - 955,077 rows kept.
+  [CISDP_SA] Converting cisr1sa12226.sas7bdat -> cisdp_sa.parquet ...
+2                                                          The SAS System                         08:33 Wednesday, December 16, 2026
+
+  [CISDP_SA] Done - 8,148,287 rows kept.
+  [CISDP_FD] Converting cisr1fd12226.sas7bdat -> cisdp_fd.parquet ...
+  [CISDP_FD] Done - 2,681,566 rows kept.
+  [LNNOTE] Converting enrh_ln_note_d15.sas7bdat -> lnnote.parquet ...
+  [LNNOTE] Done - 6,373,837 rows kept.
+  [LNCOMTFILE] Converting stg_ln_comtfile.sas7bdat -> lncomtfile.parquet ...
+  [LNCOMTFILE] Done - 1,077,801 rows kept.
+  [K1TBL] Converting k1tbl122.sas7bdat -> k1tbl.parquet ...
+  [K1TBL] Done - 7,057 rows kept.
+  [K3TBL] Converting k3tbl122.sas7bdat -> k3tbl.parquet ...
+  [K3TBL] Done - 20,487 rows kept.
+ 99% â–•â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–Œâ– (<1 s
+econd remaining)     100% â–•â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ
+â–ˆâ–ˆâ–ˆâ–ˆâ– (00:00:04.59 elapsed)     
+
+Step 2: Building BNM_SAVG...
+ 99% â–•â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–Œâ– (<1 s
+econd remaining)     100% â–•â–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆâ–ˆ
+â–ˆâ–ˆâ–ˆâ–ˆâ– (00:00:02.81 elapsed)     
+  BNM_SAVG rows: 4,291,550
+
+Step 3: Building BNM_CURN / BNM_FCY...
+  Joining FCY with CISDP and appending onto CURN...
+  BNM_CURN rows: 911,326  (incl. FCY appended)
+
+Step 4: Building BNM_DEPT (branch-level summary)...
+  BNM_DEPT rows: 75,064
+  BNM_SAVG / BNM_CURN / BNM_DEPT built in memory.
+==================================================
+Step 0: Report date components...
+  RDATE: 15/12/26
+
+Step 1: Using temporary Parquet inputs supplied by EIBMLIQI...
+
+Step 2: Loading BNM1.LOAN...
+  Loan rows (AMTIND='I', PAIDIND not P/C): 1
+  Loan rows for NOTE (+ PRODCD/PRODUCT filter): 0
+
+Step 3: Building NOTE (loan liquidity detail)...
+  NOTE rows: 0
+
+Step 4: Building FD...
+  FD rows: 14
+
+Step 5: Building SA / CA (from DALWPBBD)...
+  SA rows: 0   CA rows: 0
+
+Step 6: Building FCYCA...
+  FCYCA rows: 0
+
+Step 7: Building UNOTE (undrawn commitment portion)...
+  UNOTE rows: 0
+
+Step 8: Summarising NOTE / FD / SA / CA / FCYCA / UNOTE...
+  NOTE (combined) rows before KAPITI: 1
+
+Step 9: Running KALMLIQI (KAPITI items)...
+KALMLIQI: Building K1TBL / K3TBL detail (PART 1/2)...
+3                                                          The SAS System                         08:33 Wednesday, December 16, 2026
+
+EIBMLIQI: job failed - Conversion Error: Could not convert string '' to DOUBLE when casting from source column GWAB
+
+LINE 3:             CAST(GWAB   AS DOUBLE)  AS GWAB,
+                    ^
+NOTE: 75 records were read from the infile "cd /sas/python/virt_edw;source bin/activate;python 
+      /stgsrcsys/host/holding/pythonaii/EIBMLIQI.py".
+      The minimum record length was 0.
+      The maximum record length was 306.
+NOTE: DATA statement used (Total process time):
+      real time           18:55.22
+      cpu time            0.02 seconds
+
+
+
+
+EIBMLIQI: Starting Islamic New Liquidity Framework job stream...
+  Report date : 2026-12-15
 EIBMLIQI: job failed - "Input column check failed:\n  LOAN (loan122.sas7bdat): missing columns ['ISSDTE']"
 
 
