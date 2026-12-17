@@ -1,3 +1,10 @@
+EIBMLIQI: Starting Islamic New Liquidity Framework job stream...
+  Report date : 2026-12-15
+EIBMLIQI: job failed - "Input column check failed:\n  LOAN (loan122.sas7bdat): missing columns ['ISSDTE']"
+
+
+
+
 ****************************************************
 * Job:      EIBMLIQI                               *
 * Location: /sas/pythonITD/mis/Job                 *
