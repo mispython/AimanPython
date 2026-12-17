@@ -17,6 +17,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 import paramiko
+import pyreadstat
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -119,8 +120,15 @@ DRR_REMOTE_DIR   = "BBRS-BBR/LN1M"
 # ============================================================================
 # CHUNK SIZE FOR STREAMING LARGE .sas7bdat FILES
 # ============================================================================
-CHUNK_ROWS   = 500_000
+# pyreadstat re-positions the reader for every chunk, so fewer, larger chunks are faster.
+CHUNK_ROWS   = 2_000_000
+READ_WORKERS = 1                                      # >1 reads chunks in parallel (uses more memory)
 ROW_LIMIT    = int(os.environ.get("ROW_LIMIT", 0))   # 0 = no limit (test mode via env)
+
+# Only the columns the report actually uses are read from each .sas7bdat file.
+CIS_COLUMNS   = ["ACCTNO", "CUSTNAME", "SECCUST"]
+LOAN_COLUMNS  = ["ACCTNO", "BRANCH", "PRODUCT", "APPRLIMT", "APPRLIM2", "BALANCE"]
+LOANX_COLUMNS = ["ACCTNO", "BRANCH", "PRODUCT", "APPRLIMT", "BALANCE"]
 
 # ============================================================================
 # REPORT PAGE CONFIGURATION
@@ -194,20 +202,25 @@ print(f"  CISDP : {cisdp_path.name}")
 # ============================================================================
 print("\nStep 3: Converting .sas7bdat into parquet...")
 
-def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str) -> None:
-    """Convert a large .sas7bdat to Parquet in streaming chunks."""
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str, columns=None) -> None:
+    """Convert a large .sas7bdat to Parquet in streaming chunks (only *columns* if given)."""
     print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
     writer = None
     schema = None
     total = 0
 
     try:
-        for chunk in pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS):
-            if ROW_LIMIT and total >= ROW_LIMIT:
-                break
-            if ROW_LIMIT:
-                chunk = chunk.iloc[: ROW_LIMIT - total]
-
+        chunks = pyreadstat.read_file_in_chunks(
+            pyreadstat.read_sas7bdat,
+            str(sas_path),
+            chunksize=CHUNK_ROWS,
+            limit=ROW_LIMIT,
+            multiprocess=READ_WORKERS > 1,
+            num_processes=READ_WORKERS,
+            encoding="latin1",
+            usecols=columns,
+        )
+        for chunk, _meta in chunks:
             table = pa.Table.from_pandas(chunk, preserve_index=False)
 
             if schema is None:
@@ -246,11 +259,11 @@ def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str) -> None:
 
 
 @contextmanager
-def temp_parquet(sas_path: Path, tag: str):
+def temp_parquet(sas_path: Path, tag: str, columns=None):
     """Yield the path of a temporary Parquet copy of *sas_path*; removed on exit."""
     with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
         parquet_path = Path(tmp) / f"{tag.lower()}.parquet"
-        sas_to_parquet(sas_path, parquet_path, tag)
+        sas_to_parquet(sas_path, parquet_path, tag, columns)
         yield parquet_path
         
 
@@ -277,19 +290,19 @@ def temp_parquet(sas_path: Path, tag: str):
 # SAS sorts missing/blank first, so NULLS FIRST is required (DuckDB default is NULLS LAST).
 # ============================================================================
 def build_cisnm() -> pl.DataFrame:
-    with temp_parquet(cisdp_path, "CISDP") as cisdp_pq, \
-         temp_parquet(cisln_path, "CISLN") as cisln_pq:
+    with temp_parquet(cisdp_path, "CISDP", CIS_COLUMNS) as cisdp_pq, \
+         temp_parquet(cisln_path, "CISLN", CIS_COLUMNS) as cisln_pq:
         con = duckdb.connect(database=":memory:")
         try:
             return con.execute(f"""
                 WITH combined AS (
                     SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                           CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
+                           CAST(CUSTNAME AS VARCHAR) AS CUSTNAME,
                            CAST(SECCUST  AS VARCHAR) AS SECCUST
                     FROM read_parquet('{cisdp_pq.as_posix()}')
                     UNION ALL
                     SELECT CAST(ACCTNO   AS BIGINT)  AS ACCTNO,
-                           CAST(CUSTNAM1 AS VARCHAR) AS CUSTNAME,
+                           CAST(CUSTNAME AS VARCHAR) AS CUSTNAME,
                            CAST(SECCUST  AS VARCHAR) AS SECCUST
                     FROM read_parquet('{cisln_pq.as_posix()}')
                 ),
@@ -320,7 +333,7 @@ def build_cisnm() -> pl.DataFrame:
 #   NULL (excluded by WHERE CATG IS NOT NULL) : 3-series ACCTNO with PRODUCT 107/173
 # ============================================================================
 def build_sasc() -> pl.DataFrame:
-    with temp_parquet(loan_path, "LOAN") as loan_pq:
+    with temp_parquet(loan_path, "LOAN", LOAN_COLUMNS) as loan_pq:
         con = duckdb.connect(database=":memory:")
         try:
             return con.execute(f"""
@@ -370,7 +383,7 @@ def build_sasc() -> pl.DataFrame:
 # BY BRANCH ACCTNO). This original SAS behaviour is preserved on purpose.
 # ============================================================================
 def build_sasp() -> pl.DataFrame:
-    with temp_parquet(loanx_path, "LOANX") as loanx_pq:
+    with temp_parquet(loanx_path, "LOANX", LOANX_COLUMNS) as loanx_pq:
         con = duckdb.connect(database=":memory:")
         try:
             return con.execute(f"""
