@@ -1,119 +1,180 @@
-*****************************************************
-* Job:      EIBWDLPS                                *
-* Location: /sas/pythonITD/mis/Job                  *
-*                                                   *
-* Modified: Tuesday, December 08, 2026, 05:47:02 PM *
-*****************************************************
-Program start : 2026/12/17 08:11:38
+****************************************************
+* Job:      EIBMLIQI                               *
+* Location: /sas/pythonITD/mis/Job                 *
+*                                                  *
+* Modified: Monday, December 14, 2026, 08:35:57 PM *
+****************************************************
+Program start : 2026/12/17 08:11:37
 
 1	"""
-2	import atexit
-3	import gc
-4	import itertools
-5	import shutil
-6	import sys
-7	import tempfile
-8	from math import ceil
-9	from pathlib import Path
-10	from datetime import date
-11	import duckdb
-12	import pandas as pd
-13	import paramiko
-14	import polars as pl
-15	import pyarrow as pa
-16	import pyarrow.parquet as pq
-17	BASE_DIR = Path("/host_pq/mis")
-18	CTL_DIR          = Path("/sasdata/dwh/control")
-19	CTL_BATCH_DTTM   = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
-20	CTL_SFTP_INFO    = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
-21	SOURCE_SYSTEM_CD = "SAS"
-22	INPUT_CARD_DIR = Path("/dwh/rs_cis")
-23	CIS_DIR        = Path("/dwh/rs_cis")
-24	MNICOL_DIR     = Path("/sas/ln/mart/enrichment")
-25	OUTPUT_DIR = BASE_DIR / "output"  / "report" / "EIBWDLPS"
-26	WORK_DIR   = BASE_DIR / "parquet" / "EIBWDLPS"
-27	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-28	WORK_DIR.mkdir(parents=True, exist_ok=True)
-29	SFTP_OUTPUT_FILE = OUTPUT_DIR / "EIBWDLPS_SFTP.txt"
-30	DLP_HOST_DESC  = "DLP Server"   # must equal the HOST_DESC row in ctl_dwh_sftp_info
-31	DLP_REMOTE_DIR = ""             # "" = remote login directory
-32	CHUNK_ROWS = 500_000
-33	OBSNUM     = 5_000_000   # DATA DLP; OBSNUM = 5000000; (segment size)
-34	def get_batch_date(source_system_cd: str) -> date:
-35	print("Step 1: Deriving report date...")
-Step 1: Deriving report date...
-36	reptdate = get_batch_date(SOURCE_SYSTEM_CD)
-37	    if not CTL_BATCH_DTTM.exists():
-38	    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
-39	    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
-40	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
-41	    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
-42	    if hit.empty:
-43	    return pd.Timestamp(hit.iloc[0]).date()
-44	_day = reptdate.day
-45	if 1 <= _day <= 8:
-46	elif 9 <= _day <= 15:
-47	elif 16 <= _day <= 22:
-48	    SDD, WK, WK1 = 16, "03", "02"
-49	REPTYEAR = reptdate.strftime("%y")   # CALL SYMPUT(...,PUT(REPTDATE,YEAR2.))
-50	REPTMON  = reptdate.strftime("%m")   # CALL SYMPUT(...,PUT(MONTH(REPTDATE),Z2.))
-51	REPTDAY  = reptdate.strftime("%d")   # CALL SYMPUT(...,PUT(DAY(REPTDATE),Z2.))
-52	NOWK     = str(int(WK))              # week digit used in the CIS file names
-53	CARD_MEMBER = f"unicard{REPTYEAR}{REPTMON}{WK}"
-54	INPUT_CARD_FILE = INPUT_CARD_DIR / f"{CARD_MEMBER.lower()}.sas7bdat"
-55	INPUT_CISD_FILE    = CIS_DIR / f"cisr1ca{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
-56	INPUT_CISL_FILE    = CIS_DIR / f"cisr1ln{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
-57	INPUT_CISR_SA_FILE = CIS_DIR / f"cisr1sa{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
-58	INPUT_CISR_FD_FILE = CIS_DIR / f"cisr1fd{REPTMON}{NOWK}{REPTYEAR}.sas7bdat"
-59	INPUT_COLL_FILE  = MNICOL_DIR / f"enrh_exdwh_ln_collater_d{REPTDAY}.sas7bdat"
-60	INPUT_ICOLL_FILE = MNICOL_DIR / f"enrh_exdwh_ln_icollater_d{REPTDAY}.sas7bdat"
-61	print(f"  REPTDATE     : {reptdate}")
-  REPTDATE     : 2026-12-16
-62	print(f"  REPTYEAR/MON : {REPTYEAR}/{REPTMON}   NOWK: {WK}")
-  REPTYEAR/MON : 26/12   NOWK: 03
-63	print(f"  CARD member  : {CARD_MEMBER}")
-  CARD member  : unicard261203
-64	STRING = "ABCDEFGHIJKLMNOPQRSTUVWXYZ=`&-/\\@#*+:().,\"%\ufffd!$?_ "
-65	NUMBER = "0123456789"
-66	ZERO   = "0"
-67	FALSIC = (
-68	MASK = "###**###"
-69	def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-70	TMP_PARQUET_DIR = Path(tempfile.mkdtemp(prefix="parquet_", dir=WORK_DIR))
-71	atexit.register(shutil.rmtree, TMP_PARQUET_DIR, ignore_errors=True)
-72	_TEMP_PARQUET: dict = {}
-73	def _load_temp(sas_path: Path, tag: str) -> Path:
-74	def get_sftp_info(host_desc: str):
-75	def sftp_upload_to_dlp(local_files: list) -> None:
-76	print("\nStep 2: Converting input SAS datasets to temporary Parquet...")
+2	import gc
+3	import sys
+4	import tempfile
+5	import calendar
+6	from datetime import date, datetime, timedelta
+7	from pathlib import Path
+8	import duckdb
+9	import pandas as pd
+10	import pyarrow as pa
+11	import pyarrow.parquet as pq
+12	import DALWPBBD    # %INC PGM(DALWPBBD) equivalent -- build_savg_curn_dept()
+13	import EIBMRLFI    # %INC PGM(EIBMRLFI) equivalent -- main() drives KALMLIQI
+14	BATCH_DATE_CTL_FILE = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+15	BATCH_SOURCE = "SAS"    # SOURCE_SYSTEM_CD used for the report date
+16	INPUT_DEPOSIT_INTG_DIR = Path("/sas/deposit/dwh/integration")
+17	INPUT_DEPOSIT_ENRH_DIR = Path("/sas/deposit/dwh/enrichment")
+18	INPUT_LNNOTE_DIR       = Path("/sas/ln/dwh/enrichment")   # LN_ENRH library (ENRH_LN_NOTE_D&REPTDAY)
+19	INPUT_LNSTG_DIR        = Path("/sas/ln/dwh/staging")      # STG library (STG_LN_COMTFILE)
+20	INPUT_LOAN_DIR         = Path("/dwh/dwh_m/tempsource/ln")
+21	INPUT_KAPITI_DIR       = Path("/exdwh/host/kapiti")
+22	INPUT_CISDP_DIR        = Path("/dwh/rs_cis")    # CISDP DD (SAP.PBB.CRM.CISBEXT)
+23	OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBMLIQI")
+24	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+25	TEMP_DIR   = None       # None = system temp; set a path if the default temp area is too small
+26	CHUNK_ROWS = 500_000
+27	CONVERSIONS = [
+28	def get_batch_date_dwh(source_system_cd: str) -> str:
+29	def get_report_date() -> date:
+30	def resolve_inputs(reptdate: date) -> dict:
+31	def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
+32	                   exclude_pibb: bool = False) -> None:
+33	def build_pbb_fd_parquet(main_fd_parquet: Path, fd_parquet: Path, out_parquet: Path) -> None:
+34	def build_cisdp_parquet(cisdp_sa_parquet: Path, cisdp_fd_parquet: Path,
+35	                        out_parquet: Path) -> None:
+36	def build_lncomm_parquet(lnnote_parquet: Path, comtfile_parquet: Path,
+37	                         out_parquet: Path) -> None:
+38	def main() -> int:
+39	if __name__ == "__main__":
+40	    sys.exit(main())
+41	    print("EIBMLIQI: Starting Islamic New Liquidity Framework job stream...")
+EIBMLIQI: Starting Islamic New Liquidity Framework job stream...
+42	    try:
+43	        reptdate = get_report_date()
+44	    batch_dt = datetime.strptime(get_batch_date_dwh(BATCH_SOURCE), "%Y-%m-%d %H:%M:%S")
+45	    if not BATCH_DATE_CTL_FILE.exists():
+46	    ctl = pd.read_sas(BATCH_DATE_CTL_FILE, format="sas7bdat", encoding="utf-8")
+47	    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+48	    rows = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd]
+49	    if rows.empty:
+50	    batch_dttm = pd.to_datetime(rows.iloc[0]["BATCH_DTTM"])
+51	    return batch_dttm.strftime("%Y-%m-%d %H:%M:%S")
+52	    batch_date = batch_dt.date()
+53	    last_day = calendar.monthrange(batch_date.year, batch_date.month)[1]
+54	    if batch_date.day <= 7:
+55	    if batch_date.day == last_day:
+56	    if batch_date.day <= 14:
+57	    if batch_date.day <= 21:
+58	        return batch_date.replace(day=15)
+59	        print(f"  Report date : {reptdate}")
+  Report date : 2026-12-15
+60	        inputs = resolve_inputs(reptdate)
+61	    day_ = reptdate.day
+62	    nowk = "1" if day_ == 8 else "2" if day_ == 15 else "3" if day_ == 22 else "4"
+63	    reptmon = reptdate.strftime("%m")
+64	    reptday = reptdate.strftime("%d")
+65	    reptyy  = reptdate.strftime("%y")
+66	        "MAIN_FD": INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_fd_d{reptday}.sas7bdat",
+67	        "FD":      INPUT_DEPOSIT_ENRH_DIR / f"enrh_dp_fd_cert_d{reptday}.sas7bdat",
+68	        "CURRENT": INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_current_d{reptday}.sas7bdat",
+69	        "SAVING":  INPUT_DEPOSIT_INTG_DIR / f"intg_dp_acct_saving_d{reptday}.sas7bdat",
+70	        "CISDP_SA":   INPUT_CISDP_DIR / f"cisr1sa{reptmon}{nowk}{reptyy}.sas7bdat",
+71	        "CISDP_FD":   INPUT_CISDP_DIR / f"cisr1fd{reptmon}{nowk}{reptyy}.sas7bdat",
+72	        "LNNOTE":     INPUT_LNNOTE_DIR / f"enrh_ln_note_d{reptday}.sas7bdat",
+73	        "LNCOMTFILE": INPUT_LNSTG_DIR / "stg_ln_comtfile.sas7bdat",
+74	        "LOAN":    INPUT_LOAN_DIR / f"loan{reptmon}{nowk}.sas7bdat",
+75	        "K1TBL":   INPUT_KAPITI_DIR / f"k1tbl{reptmon}{nowk}.sas7bdat",
+76	        "K3TBL":   INPUT_KAPITI_DIR / f"k3tbl{reptmon}{nowk}.sas7bdat",
+77	    inputs = {
+78	    missing = [str(p) for p in inputs.values() if not p.exists()]
+79	    if missing:
+80	    return inputs
+81	        output_file = OUTPUT_DIR / f"LIQP_ISLM_{reptdate:%d%m%y}.txt"
+82	        print(f"  Output file : {output_file}")
+  Output file : /host_pq/mis/output/report/EIBMLIQI/LIQP_ISLM_151226.txt
+83	        with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+84	            tmp_dir = Path(tmp)
+85	            print("\nConverting input SAS datasets to temporary Parquet (once each)...")
 
-Step 2: Converting input SAS datasets to temporary Parquet...
-77	CARD_CACHE    = _load_temp(INPUT_CARD_FILE, "CARD")
-78	    key = str(sas_path)
-79	    if key not in _TEMP_PARQUET:
-80	        tmp_path = TMP_PARQUET_DIR / f"{sas_path.stem}.parquet"
-81	        _sas_to_parquet(sas_path, tmp_path, tag)
-82	    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-  [CARD] Converting unicard261203.sas7bdat -> unicard261203.parquet ...
-83	    writer = None
-84	    schema = None
-85	    total = 0
-86	    def _build_schema(df: "pd.DataFrame") -> pa.Schema:
-87	    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIBWDLPS.py", line 363, in <module>
-    CARD_CACHE    = _load_temp(INPUT_CARD_FILE, "CARD")
-  File "/sas/pythonITD/mis/Job/EIBWDLPS.py", line 287, in _load_temp
-    _sas_to_parquet(sas_path, tmp_path, tag)
-  File "/sas/pythonITD/mis/Job/EIBWDLPS.py", line 250, in _sas_to_parquet
-    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/pandas/io/sas/sasreader.py", line 164, in read_sas
-    reader = SAS7BDATReader(
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/pandas/io/sas/sas7bdat.py", line 209, in __init__
-    self.handles = get_handle(
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/pandas/io/common.py", line 882, in get_handle
-    handle = open(handle, ioargs.mode)
-FileNotFoundError: [Errno 2] No such file or directory: '/dwh/rs_cis/unicard261203.sas7bdat'
+Converting input SAS datasets to temporary Parquet (once each)...
+86	            parquet = {}
+87	            for tag, exclude_pibb in CONVERSIONS:
+88	                parquet[tag] = tmp_dir / f"{tag.lower()}.parquet"
+89	                sas_to_parquet(inputs[tag], parquet[tag], tag, exclude_pibb)
+90	    print(f"  [{tag}] Converting {sas_path.name} -> {parquet_path.name} ...")
+  [LOAN] Converting loan122.sas7bdat -> loan.parquet ...
+91	    writer = None
+92	    schema = None
+93	    total = 0
+94	    reader = pd.read_sas(sas_path, format="sas7bdat", encoding="latin1", chunksize=CHUNK_ROWS)
+95	    for chunk in reader:
+96	        if exclude_pibb:
+97	            entity = chunk["ENTITY_CD"].fillna("").astype(str).str.strip()
+98	            chunk = chunk[entity != "PIBB"]
+99	        table = pa.Table.from_pandas(chunk, preserve_index=False)
+100	        if schema is None:
+101	            fields = []
+102	            for field in table.schema:
+103	                if pa.types.is_null(field.type):
+104	                    fields.append(field)
+105	                    fields.append(pa.field(field.name, pa.string()))
+106	            schema = pa.schema(fields)
+107	            table = table.cast(schema, safe=False)
+108	            writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
+109	        writer.write_table(table)
+110	        total += len(chunk)
+111	        del chunk, table
+112	        gc.collect()
+113	            cast_arrays = []
+114	            for field in schema:
+115	                col = table.column(field.name)
+116	                if col.type != field.type:
+117	                cast_arrays.append(col)
+118	                    try:
+119	                        col = col.cast(field.type, safe=False)
+120	            table = pa.Table.from_arrays(cast_arrays, schema=schema)
+121	    if writer:
+122	        writer.close()
+123	    print(f"  [{tag}] Done â€” {total:,} rows kept.")
+  [LOAN] Done â€” 2,033,629 rows kept.
+  [MAIN_FD] Converting intg_dp_acct_fd_d15.sas7bdat -> main_fd.parquet ...
+  [MAIN_FD] Done â€” 1,871,564 rows kept.
+  [FD] Converting enrh_dp_fd_cert_d15.sas7bdat -> fd.parquet ...
+  [FD] Done â€” 3,163,930 rows kept.
+  [SAVING] Converting intg_dp_acct_saving_d15.sas7bdat -> saving.parquet ...
+  [SAVING] Done â€” 4,372,194 rows kept.
+  [CURRENT] Converting intg_dp_acct_current_d15.sas7bdat -> current.parquet ...
+  [CURRENT] Done â€” 955,077 rows kept.
+  [CISDP_SA] Converting cisr1sa12226.sas7bdat -> cisdp_sa.parquet ...
+  [CISDP_SA] Done â€” 8,148,287 rows kept.
+  [CISDP_FD] Converting cisr1fd12226.sas7bdat -> cisdp_fd.parquet ...
+  [CISDP_FD] Done â€” 2,681,566 rows kept.
+  [LNNOTE] Converting enrh_ln_note_d15.sas7bdat -> lnnote.parquet ...
+  [LNNOTE] Done â€” 6,373,837 rows kept.
+  [LNCOMTFILE] Converting stg_ln_comtfile.sas7bdat -> lncomtfile.parquet ...
+  [LNCOMTFILE] Done â€” 1,077,801 rows kept.
+  [K1TBL] Converting k1tbl122.sas7bdat -> k1tbl.parquet ...
+  [K1TBL] Done â€” 7,057 rows kept.
+  [K3TBL] Converting k3tbl122.sas7bdat -> k3tbl.parquet ...
+  [K3TBL] Done â€” 20,487 rows kept.
+124	            fd_pbb = tmp_dir / "fd_pbb.parquet"
+125	            build_pbb_fd_parquet(parquet["MAIN_FD"], parquet["FD"], fd_pbb)
+126	    con = duckdb.connect(database=":memory:")
+127	    try:
+128	        con.execute(f"""
+129	                FROM read_parquet('{fd_parquet.as_posix()}') AS f
+130	                    FROM read_parquet('{main_fd_parquet.as_posix()}')
+131	            ) TO '{out_parquet.as_posix()}' (FORMAT PARQUET)
+132	        con.close()
+133	            EIBMRLFI.main(
+134	    except Exception as exc:
+135	        print(f"EIBMLIQI: job failed - {exc}")
+EIBMLIQI: job failed - Binder Error: Table "f" does not have a column named "ACCTNO"
 
-Total time elapsed : 00:00:05
-Program end : 2026/12/17 08:11:44
+Candidate bindings: : "ACCT_NUM", "ACCOUNT_TYPE_CD"
+
+LINE 12:                   ON CAST(f.ACCTNO AS BIGINT) = m.ACCTNO
+                                   ^
+136	        return 4
+
+Total time elapsed : 06:27:10
+Program end : 2026/12/17 14:38:48
