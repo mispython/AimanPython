@@ -1,70 +1,87 @@
-==================== PBB ====================
 
-LIBNAME LN_ENRH '/sas/ln/dwh/enrichment';
-LIBNAME STG	'/sas/ln/dwh/staging';
+#!/usr/bin/env python3
 
-/*GET LNCOMM*/
-DATA LNNOTE;
-	SET LN_ENRH.ENRH_LN_NOTE_D&REPTDAY;
-	IF ENTITY_CD NE 'PIBB';
-	KEEP ACCTNO COMMNO;
-RUN;
-PROC SORT DATA=LNNOTE NODUPKEY; BY ACCTNO COMMNO;RUN; 
-       
-DATA LNCOMM;
-	SET STG.STG_LN_COMTFILE;
+import pandas as pd
+from pathlib import Path
 
-	KEEP ACCTNO COMMNO CUSEDAMT;
-RUN;
-PROC SORT DATA=LNCOMM; BY ACCTNO COMMNO;RUN;                                           
+# ============================================================
+# INPUT PATHS
+# ============================================================
 
-DATA LNCOMM;                                         
-   MERGE LNCOMM(IN=A) LNNOTE(IN=B); 
-   BY ACCTNO COMMNO;       
-   IF A AND B THEN OUTPUT;                                
-   IF A AND NOT B THEN DO;                                
-      IF (2000000000<=ACCTNO<=2899999999) OR              
-         (8000000000<=ACCTNO<=8899999999) THEN OUTPUT;    
-   END;                                                   
-RUN;
-PROC SORT DATA=LNCOMM; BY ACCTNO COMMNO;RUN;  
+DATASETS = {
+    "MAIN_FD (INTG)": Path(
+        "/sas/deposit/dwh/integration/intg_dp_acct_fd_d15.sas7bdat"
+    ),
 
-/*END LNCOMM*/
+    "FD (ENRH)": Path(
+        "/sas/deposit/dwh/enrichment/enrh_dp_fd_cert_d15.sas7bdat"
+    ),
+
+    "CURRENT (INTG)": Path(
+        "/sas/deposit/dwh/integration/intg_dp_acct_current_d15.sas7bdat"
+    ),
+
+    "SAVING (INTG)": Path(
+        "/sas/deposit/dwh/integration/intg_dp_acct_saving_d15.sas7bdat"
+    ),
+
+    "LNNOTE (ENRH)": Path(
+        "/sas/ln/dwh/enrichment/enrh_ln_note_d15.sas7bdat"
+    ),
+}
+
+# ============================================================
+# READ DATASET COLUMNS
+# ============================================================
+
+def main():
+
+    print("=" * 80)
+    print("EIBMLIQI - ENRH & INTG DATASET COLUMN INVENTORY")
+    print("=" * 80)
+
+    for name, file_path in DATASETS.items():
+
+        print(f"\n{'=' * 80}")
+        print(f"Dataset : {name}")
+        print(f"File    : {file_path}")
+        print("=" * 80)
+
+        if not file_path.exists():
+            print("[ERROR] File not found.")
+            continue
+
+        try:
+            reader = pd.read_sas(
+                file_path,
+                format="sas7bdat",
+                encoding="latin1",
+                chunksize=1
+            )
+
+            chunk = next(reader, None)
+
+            if chunk is None:
+                print("[WARNING] Dataset is empty.")
+                continue
+
+            columns = chunk.columns.tolist()
+
+            print(f"Total columns: {len(columns)}\n")
+
+            for position, column in enumerate(columns, start=1):
+                print(f"{position:03d}. {column}")
+
+            del chunk
+            reader.close()
+
+        except Exception as e:
+            print(f"[ERROR] Unable to read dataset: {e}")
+
+    print("\n" + "=" * 80)
+    print("COLUMN INVENTORY COMPLETED")
+    print("=" * 80)
 
 
-
-
--------------------------------------------------------------------
-
-==================== PIBB ====================
-
-LIBNAME LN_ENRH '/sas/ln/dwh/enrichment';
-LIBNAME STG	'/sas/ln/dwh/staging';
-
-/*GET LNCOMM*/
-DATA LNNOTE;
-	SET LN_ENRH.ENRH_LN_NOTE_D&REPTDAY;
-	IF ENTITY_CD EQ 'PIBB';
-	KEEP ACCTNO COMMNO;
-RUN;
-PROC SORT DATA=LNNOTE NODUPKEY; BY ACCTNO COMMNO;RUN; 
-       
-DATA LNCOMM;
-	SET STG.STG_LN_COMTFILE;
-
-	KEEP ACCTNO COMMNO CUSEDAMT;
-RUN;
-PROC SORT DATA=LNCOMM; BY ACCTNO COMMNO;RUN;                                           
-
-DATA LNCOMM;                                         
-   MERGE LNCOMM(IN=A) LNNOTE(IN=B); 
-   BY ACCTNO COMMNO;       
-   IF A AND B THEN OUTPUT;                                
-   IF A AND NOT B THEN DO;                                
-      IF (2900000000<=ACCTNO<=2999999999) OR
-         (8900000000<=ACCTNO<=8999999999)THEN OUTPUT;   
-   END;                                                   
-RUN;
-PROC SORT DATA=LNCOMM; BY ACCTNO COMMNO;RUN;  
-
-/*END LNCOMM*/
+if __name__ == "__main__":
+    main()
