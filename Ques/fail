@@ -1,55 +1,104 @@
-    "LOAN":       ["ACCTNO", "NOTENO", "AMTIND", "PAIDIND", "PRODCD", "PRODUCT", "CUSTCD",
-                   "ACCTYPE", "BALANCE", "COMMNO", "APPRLIM2", "BLDATE", "EXPRDATE",
-                   "PAYFREQ", "ISSUEDT", "PAYAMT", "LOANSTAT", "UNDRAWN", "APPRDATE",
-                   "ENTITY_CD"],
-
-
+def _num_sql(column: str) -> str:
+    """SQL expression returning *column* as DOUBLE whether the file holds a number or
+    character text; blank text becomes NULL (SAS missing), any other text raises."""
+    return f"CAST(NULLIF(TRIM(CAST({column} AS VARCHAR)), '') AS DOUBLE)"
 
 
 def _date_sql(con, parquet_path: Path, column: str) -> str:
-    """SQL expression returning *column* of a Parquet file as a DATE.
-    Columns that carry a SAS date/datetime format arrive as DATE / TIMESTAMP and are
-    cast directly; plain numeric columns are SAS day numbers counted from 1960-01-01."""
+    """SQL expression returning *column* as DATE. DATE / TIMESTAMP columns are cast
+    directly, character columns are cast with blank -> NULL, and plain numeric columns
+    are SAS day numbers counted from 1960-01-01."""
     dtype = str(con.execute(
         f"DESCRIBE SELECT {column} FROM read_parquet('{parquet_path.as_posix()}')"
     ).fetchall()[0][1]).upper()
-    if dtype.startswith(("DATE", "TIMESTAMP", "VARCHAR")):
-        return f"TRY_CAST({column} AS DATE)"
+    if dtype.startswith(("DATE", "TIMESTAMP")):
+        return f"CAST({column} AS DATE)"
+    if dtype.startswith("VARCHAR"):
+        return f"CAST(NULLIF(TRIM({column}), '') AS DATE)"
     return f"(DATE '1960-01-01' + CAST({column} AS INTEGER))"
 
 
 
 
-    con = duckdb.connect(":memory:")
-    bldate_sql = _date_sql(con, loan_cache, "BLDATE")
-    exprdate_sql = _date_sql(con, loan_cache, "EXPRDATE")
-    issdte_sql = _date_sql(con, loan_cache, "ISSUEDT")
-    apprdate_sql = _date_sql(con, loan_cache, "APPRDATE")
-    loan_all = con.execute(f"""
+    con = duckdb.connect(database=":memory:")
+    gwab_sql = _num_sql("GWAB")
+    gwbalc_sql = _num_sql("GWBALC")
+    matdt_sql = _date_sql(con, k1_cache, "GWMDT")
+    raw = con.execute(f"""
         SELECT
-            CAST(ACCTNO AS BIGINT) AS ACCTNO,
-            CAST(NOTENO AS INTEGER) AS NOTENO,
-            CAST(AMTIND AS VARCHAR) AS AMTIND,
-            CAST(PAIDIND AS VARCHAR) AS PAIDIND,
-            CAST(PRODCD AS VARCHAR) AS PRODCD,
-            CAST(PRODUCT AS INTEGER) AS PRODUCT,
-            CAST(CUSTCD AS VARCHAR) AS CUSTCD,
-            CAST(ACCTYPE AS VARCHAR) AS ACCTYPE,
-            CAST(BALANCE AS DOUBLE) AS BALANCE,
-            CAST(COMMNO AS INTEGER) AS COMMNO,
-            CAST(APPRLIM2 AS DOUBLE) AS APPRLIM2,
-            {bldate_sql} AS BLDATE,
-            {exprdate_sql} AS EXPRDATE,
-            CAST(PAYFREQ AS VARCHAR) AS PAYFREQ,
-            {issdte_sql} AS ISSDTE,
-            CAST(PAYAMT AS DOUBLE) AS PAYAMT,
-            CAST(LOANSTAT AS INTEGER) AS LOANSTAT,
-            CAST(UNDRAWN AS DOUBLE) AS UNDRAWN,
-            {apprdate_sql} AS APPRDATE
-        FROM read_parquet('{loan_cache.as_posix()}')
-        WHERE AMTIND = 'I' AND PAIDIND NOT IN ('P','C')
+            {gwab_sql}              AS GWAB,
+            CAST(GWOCY  AS VARCHAR) AS GWOCY,
+            CAST(GWCCY  AS VARCHAR) AS GWCCY,
+            CAST(GWMVT  AS VARCHAR) AS GWMVT,
+            CAST(GWMVTS AS VARCHAR) AS GWMVTS,
+            CAST(GWDLP  AS VARCHAR) AS GWDLP,
+            CAST(GWCTP  AS VARCHAR) AS GWCTP,
+            CAST(GWSHN  AS VARCHAR) AS GWSHN,
+            CAST(GWACT  AS VARCHAR) AS GWACT,
+            {matdt_sql}             AS MATDT,
+            {gwbalc_sql}            AS AMOUNT
+        FROM read_parquet('{k1_cache.as_posix()}')
     """).pl()
     con.close()
+
+
+
+
+    utamoc_sql = _num_sql("UTAMOC")
+    utdpf_sql = _num_sql("UTDPF")
+    utaict_sql = _num_sql("UTAICT")
+    matdt_sql = _date_sql(con, k3_cache, "MATDT")
+    raw = con.execute(f"""
+        SELECT
+            CAST(UTREF  AS VARCHAR) AS UTREF,
+            CAST(UTSTY  AS VARCHAR) AS UTSTY,
+            CAST(UTCCY  AS VARCHAR) AS UTCCY,
+            {utamoc_sql}            AS UTAMOC,
+            {utdpf_sql}             AS UTDPF,
+            CAST(UTDLP  AS VARCHAR) AS UTDLP,
+            {utaict_sql}            AS UTAICT,
+            CAST(UTCTP  AS VARCHAR) AS UTCTP,
+            CAST(UTCUS  AS VARCHAR) AS UTCUS,
+            CAST(UTCLC  AS VARCHAR) AS UTCLC,
+            {matdt_sql}             AS MATDT
+        FROM read_parquet('{k3_cache.as_posix()}')
+    """).pl()
+
+
+
+
+def build_distribution_profile(k1_cache: Path, k3_cache: Path) -> pl.DataFrame:
+    con = duckdb.connect(database=":memory:")
+    gwbalc_sql = _num_sql("GWBALC")
+    utamoc_sql = _num_sql("UTAMOC")
+    utdpf_sql = _num_sql("UTDPF")
+    repos = con.execute(f"""
+        SELECT
+            'NON-INTERBANK REPOS' AS CAT,
+            CAST(GWSHN AS VARCHAR) AS NAME,
+            {gwbalc_sql} AS AMOUNT
+        FROM read_parquet('{k1_cache.as_posix()}')
+        WHERE GWCCY = 'MYR' AND GWMVT = 'P' AND GWMVTS = 'M'
+          AND SUBSTR(GWCTP,1,1) != 'B'
+          AND SUBSTR(GWDLP,2,2) IN ('MI','MT')
+    """).pl()
+
+    nids = con.execute(f"""
+        SELECT
+            'NON-INTERBANK NIDS' AS CAT,
+            CAST(UTCUS AS VARCHAR) || CAST(UTCLC AS VARCHAR) AS NAME,
+            CASE WHEN UTSTY = 'IDC'
+                 THEN {utamoc_sql} + {utdpf_sql}
+                 ELSE {utamoc_sql} - {utdpf_sql} END AS AMOUNT
+        FROM read_parquet('{k3_cache.as_posix()}')
+        WHERE SUBSTR(UTCTP,1,1) != 'B'
+          AND UTREF IN ('PFD','PLD','PSD','PZD','PDC')
+          AND UTSTY IN ('IFD','ILD','ISD','IZD','IDC')
+    """).pl()
+    con.close()
+
+    combined = pl.concat([repos, nids])
+    return combined.group_by(["CAT", "NAME"]).agg(pl.col("AMOUNT").sum())
 
 
 
