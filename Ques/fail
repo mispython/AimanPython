@@ -7,13 +7,51 @@ print("\n" + "=" * 80)
 print("REARRANGING COLUMNS AND MATCHING DATA TYPES")
 print("=" * 80)
 
-# Match original column arrangement
+# Rearrange columns according to original Parquet
 new_df = new_df.select(original_columns)
 
-# Match original data types
+# Display data type changes
+print("\nDATA TYPE CONVERSION:")
+
+for column in original_columns:
+
+    original_dtype = original_df.schema[column]
+    new_dtype = new_df.schema[column]
+
+    if new_dtype != original_dtype:
+        print(
+            f"{column:<30} "
+            f"{str(new_dtype):<25} -> {original_dtype}"
+        )
+    else:
+        print(
+            f"{column:<30} "
+            f"{str(new_dtype):<25} -> No Change"
+        )
+
+# Convert data types to match original Parquet
 new_df = new_df.with_columns([
     pl.col(column).cast(original_df.schema[column])
     for column in original_columns
 ])
 
-print("Column arrangement and data type conversion completed.")
+# Display final data types
+print("\nFINAL DATA TYPE VERIFICATION:")
+
+for position, column in enumerate(new_df.columns, start=1):
+
+    final_dtype = new_df.schema[column]
+    original_dtype = original_df.schema[column]
+
+    status = "MATCH" if final_dtype == original_dtype else "MISMATCH"
+
+    print(
+        f"{position:>4}. {column:<30} "
+        f"{str(final_dtype):<25} [{status}]"
+    )
+
+# Verify final schema
+if new_df.schema != original_df.schema:
+    raise ValueError("Final schema does not match original Parquet.")
+
+print("\nColumn arrangement and data types verified successfully.")
