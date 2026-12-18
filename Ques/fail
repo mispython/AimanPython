@@ -1,156 +1,19 @@
 
-import polars as pl
-from pathlib import Path
-
 # ==========================================================
-# CONFIGURATION
-# ==========================================================
-
-ORIGINAL_FILE = Path(r"C:\Users\aiman\Desktop\SAS_Python_Migration\DUMMY\original.parquet")
-
-NEW_FILE = Path(r"C:\Users\aiman\Desktop\SAS_Python_Migration\DUMMY\new.parquet")
-
-OUTPUT_FILE = Path(r"C:\Users\aiman\Desktop\SAS_Python_Migration\DUMMY\new_rearranged.parquet")
-
-
-# ==========================================================
-# STEP 1: READ BOTH PARQUET FILES
-# ==========================================================
-
-original_df = pl.read_parquet(ORIGINAL_FILE)
-new_df = pl.read_parquet(NEW_FILE)
-
-
-# ==========================================================
-# STEP 2: DISPLAY ORIGINAL DATASET SCHEMA
+# STEP 6: REARRANGE COLUMNS AND MATCH DATA TYPES
 # ==========================================================
 
 print("\n" + "=" * 80)
-print("ORIGINAL PARQUET SCHEMA")
+print("REARRANGING COLUMNS AND MATCHING DATA TYPES")
 print("=" * 80)
 
-print(f"Total Rows    : {original_df.height:,}")
-print(f"Total Columns : {original_df.width}")
-
-for position, (column, dtype) in enumerate(original_df.schema.items(), start=1):
-    print(f"{position:>4}. {column:<30} {dtype}")
-
-
-# ==========================================================
-# STEP 3: DISPLAY NEW DATASET SCHEMA
-# ==========================================================
-
-print("\n" + "=" * 80)
-print("NEW PARQUET SCHEMA")
-print("=" * 80)
-
-print(f"Total Rows    : {new_df.height:,}")
-print(f"Total Columns : {new_df.width}")
-
-for position, (column, dtype) in enumerate(new_df.schema.items(), start=1):
-    print(f"{position:>4}. {column:<30} {dtype}")
-
-
-# ==========================================================
-# STEP 4: CHECK COLUMN DIFFERENCES
-# ==========================================================
-
-original_columns = original_df.columns
-new_columns = new_df.columns
-
-missing_columns = [
-    col for col in original_columns
-    if col not in new_columns
-]
-
-extra_columns = [
-    col for col in new_columns
-    if col not in original_columns
-]
-
-print("\n" + "=" * 80)
-print("COLUMN DIFFERENCE CHECK")
-print("=" * 80)
-
-print(f"Missing Columns : {missing_columns}")
-print(f"Extra Columns   : {extra_columns}")
-
-if missing_columns or extra_columns:
-    raise ValueError(
-        "Column names do not match. "
-        "Cannot rearrange safely."
-    )
-
-
-# ==========================================================
-# STEP 5: CHECK DATA TYPE DIFFERENCES
-# ==========================================================
-
-print("\n" + "=" * 80)
-print("DATA TYPE DIFFERENCE CHECK")
-print("=" * 80)
-
-dtype_differences = []
-
-for column in original_columns:
-
-    original_dtype = original_df.schema[column]
-    new_dtype = new_df.schema[column]
-
-    if original_dtype != new_dtype:
-        dtype_differences.append(
-            (column, original_dtype, new_dtype)
-        )
-
-if dtype_differences:
-    for column, original_dtype, new_dtype in dtype_differences:
-        print(
-            f"{column:<30} "
-            f"Original: {original_dtype} | "
-            f"New: {new_dtype}"
-        )
-else:
-    print("All column data types match.")
-
-
-# ==========================================================
-# STEP 6: REARRANGE NEW DATASET
-# ==========================================================
-
-print("\n" + "=" * 80)
-print("REARRANGING NEW DATASET")
-print("=" * 80)
-
+# Match original column arrangement
 new_df = new_df.select(original_columns)
 
-print("Column rearrangement completed.")
+# Match original data types
+new_df = new_df.with_columns([
+    pl.col(column).cast(original_df.schema[column])
+    for column in original_columns
+])
 
-
-# ==========================================================
-# STEP 7: VERIFY COLUMN ARRANGEMENT
-# ==========================================================
-
-if new_df.columns != original_df.columns:
-    raise ValueError("Column arrangement verification failed.")
-
-print("Column arrangement verified successfully.")
-
-print("\nOriginal vs Rearranged New Dataset:")
-
-for position, column in enumerate(original_df.columns, start=1):
-    print(f"{position:>4}. {column}")
-
-
-# ==========================================================
-# STEP 8: SAVE REARRANGED DATASET
-# ==========================================================
-
-new_df.write_parquet(OUTPUT_FILE)
-
-print("\n" + "=" * 80)
-print("COMPLETED")
-print("=" * 80)
-
-print(f"Output File: {OUTPUT_FILE}")
-print(f"Total Rows : {new_df.height:,}")
-print(f"Total Cols : {new_df.width}")
+print("Column arrangement and data type conversion completed.")
