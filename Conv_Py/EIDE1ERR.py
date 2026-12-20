@@ -374,41 +374,5 @@ def main() -> None:
     except PermissionError:
         print(f"[WARN] No permission to delete trigger file : {TRIGGER_FILE}")
 
-
-
-
-
-
-
-
-
-TO BE COMPLETED BY SCOS
-
-1. Create job "FTPDTCNT"
-
-Application: RBP#EDW#DAILY2
-Time: 10:00 A.M.
- 
-
-//FTPDTCNT JOB MSGCLASS=X,MSGLEVEL=(1,1),REGION=8M
-//******************************************************************
-//* PYTHON MIGRATION (EIDE1ERR)
-//* PULL VALIDATION ERROR REPORT (IBM VS DETICA) FROM EDW
-//******************************************************************
-//*%OPC SCAN
-//RUNSFTP  EXEC COZBATCH
-//CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(EDW#SFTP)
-//           DD *
-lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
-lzopts linerule=$lr
-lzopts lrecl=133,recfm=fb,blksize=0,space=cyl.5.1
-cd /host_pq/mis/output/detica
-GET EIDE1ERR_%OYY.%OMM.%ODD..txt   //SAP.AML.DETICA.COUNT.NEW(+1)    
-EOB
-/*
- 
-
-
-
 if __name__ == "__main__":
     main()
