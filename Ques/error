@@ -1,11 +1,24 @@
-Step 7: Updating monthly store (RB01DP)...
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIBDRBDP.py", line 74, in <module>
-    import EIBDRB01  # noqa: F401,E402
-  File "/sas/pythonITD/mis/Job/EIBDRB01.py", line 458, in <module>
-    store_df = pl.concat([rbdp, existing_df], how="vertical_relaxed")
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/functions/eager.py", line 184, in concat
-    out = wrap_ldf(
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/lazyframe/frame.py", line 2032, in collect
-    return wrap_df(ldf.collect(callback))
-polars.exceptions.ComputeError: schema names differ: got TOTFCYFD, expected AUD
+TO BE COMPLETED BY SCOS
+
+1. Create job "FTPDTCNT"
+
+Application: RBP#EDW#DAILY2
+Time: 12:00 P.M.
+ 
+
+//FTPDTCNT JOB MSGCLASS=X,MSGLEVEL=(1,1),REGION=8M
+//******************************************************************
+//* PYTHON MIGRATION (EIDE1ERR)
+//* PULL VALIDATION ERROR REPORT (IBM VS DETICA) FROM EDW
+//******************************************************************
+//*%OPC SCAN
+//RUNSFTP  EXEC COZBATCH
+//CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(EDW#SFTP)
+//           DD *
+lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
+lzopts linerule=$lr
+lzopts lrecl=133,recfm=fb,blksize=0,space=cyl.5.1
+cd /host_pq/mis/output/detica
+GET EIDE1ERR_%OYY.%OMM.%ODD..txt   //SAP.AML.DETICA.COUNT.NEW(+1)    
+EOB
+/*
