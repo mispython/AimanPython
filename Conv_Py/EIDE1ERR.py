@@ -338,11 +338,16 @@ def write_report(count: pl.DataFrame, output_path: Path) -> None:
 
     out_lines.append(_footer_line())
 
-    # Write with LRECL=133 fixed-width lines
-    with open(output_path, "w", encoding="latin1") as fh:
+    # # Write with LRECL=133 fixed-width lines
+    # with open(output_path, "w", encoding="latin1") as fh:
+    #     for line in out_lines:
+    #         # Pad / truncate to LRECL
+    #         fh.write(f"{line:<{LRECL}}\n")
+          
+    # Write with LRECL=133 fixed-width lines (CRLF for FTP text transfer)
+    with open(output_path, "w", encoding="latin1", newline="") as fh:
         for line in out_lines:
-            # Pad / truncate to LRECL
-            fh.write(f"{line:<{LRECL}}\n")
+            fh.write(f"{line:<{LRECL}}\r\n")
 
     print(f"[OUTPUT] {output_path}")
 
