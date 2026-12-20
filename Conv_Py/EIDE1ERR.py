@@ -21,7 +21,7 @@ import pandas as pd
 # executes its unrelated top-level dependencies (sas7bdat library,
 # requests/HTTPBasicAuth for Azure DevOps), which are not installed
 # on this server and are not needed by this program. Only the
-# function actually used here — get_batch_date_dwh() — is reproduced
+# function actually used here â€” get_batch_date_dwh() â€” is reproduced
 # below, using a library this program already imports (pandas). This
 # keeps batch-date-driven behaviour identical to the original design.
 # ------------------------------------------------------------------
@@ -65,16 +65,16 @@ def get_batch_date_dwh(source_system_cd: str) -> str:
 # ------------------------------------------------------------
 # Paths
 # ------------------------------------------------------------
-# Testing Path
-BASE_DIR   = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
-STG_DIR    = Path("/stgsrcsys/host/uat/AII")
-INPUT_DIR  = STG_DIR  / "EIDE1ERR"
-OUTPUT_DIR = BASE_DIR / "output/EIDE1ERR"
+# # Testing Path
+# BASE_DIR   = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
+# STG_DIR    = Path("/stgsrcsys/host/uat/AII")
+# INPUT_DIR  = STG_DIR  / "EIDE1ERR"
+# OUTPUT_DIR = BASE_DIR / "output/EIDE1ERR"
 
-# # Production Path
-# BASE_DIR   = Path("/host_pq/mis")
-# INPUT_DIR  = BASE_DIR / "input" / "detica"
-# OUTPUT_DIR = BASE_DIR / "output" / "detica"
+# Production Path
+BASE_DIR   = Path("/host_pq/mis")
+INPUT_DIR  = BASE_DIR / "input" / "detica"
+OUTPUT_DIR = BASE_DIR / "output" / "detica"
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -114,7 +114,7 @@ OUTPUT_PATH  = OUTPUT_DIR / f"EIDE1ERR_{_file_date_suffix}.txt"
 
 # ============================================================
 # Read DETFL  (DETICA counts)
-# INFILE DETFL FIRSTOBS=4  → skip first 3 lines
+# INFILE DETFL FIRSTOBS=4  â†’ skip first 3 lines
 # INPUT @01 DETNAME $40.  @42 DET_CNT 12.
 # IF DET_CNT >= 0
 # UID + 1  (SAS retain-counter, starts at 1)
@@ -125,7 +125,7 @@ def read_detica(path: Path) -> pl.DataFrame:
         lines = fh.readlines()
 
     uid = 0
-    for line in lines[3:]:          # FIRSTOBS=4 → skip lines 0-2
+    for line in lines[3:]:          # FIRSTOBS=4 â†’ skip lines 0-2
         # pad / right-fill to at least 53 chars to safely slice
         line = line.rstrip("\n").rstrip("\r")
         padded = line.ljust(53)
@@ -181,7 +181,7 @@ def read_ibm(path: Path) -> pl.DataFrame:
 
 
 # ============================================================
-# Merge DETICA + IBM on UID  (MERGE … BY UID; IF A AND B)
+# Merge DETICA + IBM on UID  (MERGE â€¦ BY UID; IF A AND B)
 # Compute DIFF and TALLY
 # ============================================================
 def build_count(detica: pl.DataFrame, ibm: pl.DataFrame) -> pl.DataFrame:
@@ -239,7 +239,7 @@ def _header_lines() -> list[str]:
     # Separator
     lines.append(SEP_LINE)
 
-    # Column headers – row 1
+    # Column headers â€“ row 1
     h1 = (
         f"{'Obs':<5}"
         f"{'Batch Name (DETICA)':<34}"
@@ -255,7 +255,7 @@ def _header_lines() -> list[str]:
     )
     lines.append(h1[:132])
 
-    # Column headers – row 2
+    # Column headers â€“ row 2
     h2 = (
         " " * 39
         + f"{'(DETICA)':>14}"
@@ -289,12 +289,12 @@ def _detail_lines(row: dict) -> list[str]:
     tally    = str(row["TALLY"])
 
     # SAS column positions are 1-based; Python slices are 0-based
-    # @001  UID        3.   → cols 1-3
-    # @006  DETNAME   $40.  → cols 6-45
-    # @040  DET_CNT   12.   → cols 40-51
-    # @058  IBM_CNT   12.   → cols 58-69
-    # @075  DIFF      12.   → cols 75-86
-    # @096  TALLY      $1.  → col  96
+    # @001  UID        3.   â†’ cols 1-3
+    # @006  DETNAME   $40.  â†’ cols 6-45
+    # @040  DET_CNT   12.   â†’ cols 40-51
+    # @058  IBM_CNT   12.   â†’ cols 58-69
+    # @075  DIFF      12.   â†’ cols 75-86
+    # @096  TALLY      $1.  â†’ col  96
     buf = [" "] * 133
     uid_s     = f"{uid:>3}"
     detname_s = f"{detname:<40}"
