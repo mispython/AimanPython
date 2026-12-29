@@ -57,6 +57,7 @@ NON-FILE / DERIVED INPUTS
 """
 
 import gc
+import sys
 import tempfile
 from datetime import date, timedelta
 from pathlib import Path
@@ -81,6 +82,26 @@ CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"   # all dates
 CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"    # all SFTP info
 BATCH_SOURCE   = "SAS"                                     # SOURCE_SYSTEM_CD used for report date
 
+PROGRAM_NAME   = "EIIWKAPE"
+
+# ----------------------------------------------------------------------------
+# RUN SCHEDULE (by REPORT DATE = batch date of BATCH_SOURCE)
+#   ONLY(003) DAY(DAY) MONTH(JANUARY APRIL JULY OCTOBER)
+#   ONLY(004) DAY(DAY) MONTH(JUNE)
+#   ONLY(011) DAY(DAY) MONTH            -> every month
+#   ONLY(018) DAY(DAY) MONTH            -> every month
+#   ONLY(025) DAY(DAY) MONTH(NOVEMBER)
+# Key = day of month, value = set of months (1-12) the program may run.
+# ----------------------------------------------------------------------------
+ALL_MONTHS = set(range(1, 13))
+RUN_SCHEDULE = {
+    3:  {1, 4, 7, 10},
+    4:  {6},
+    11: ALL_MONTHS,
+    18: ALL_MONTHS,
+    25: {11},
+}
+
 # ============================================================================
 # PATH CONFIGURATION (each physical input kept independent)
 # ============================================================================
@@ -89,11 +110,11 @@ BASE_DIR    = Path("/exdwh/host")
 INPUT_BNMK_REP4X_DIR = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_rep4x
 INPUT_BNMK_REP2_DIR  = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_rep2    (also used by PIBELQ)
 INPUT_BNMK_TBL1_DIR  = BASE_DIR / "kapiti/pibb_sasdata_dly"     # bnmk_tbl1    (used by PIBELQ)
-INPUT_BNMS_ELSCD_DIR = BASE_DIR / "NEED TO CONFIRMED WITH PAS"  # bnms_elscd
+INPUT_BNMS_ELSCD_DIR = Path("/host/mis/input/rdal/pibb")        # bnms_elscd
 
 ELW_PATH             = Path("/host_pq/mis/input/year")
-# INPUT_BNM_ELW_DIR    = BNM_ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
-# INPUT_BNMB_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
+# INPUT_BNM_ELW_DIR    = ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
+# INPUT_BNMB_ELW_DIR   = ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
 
 OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIIWKAPE")
 OUTPUT_NSRS_DIR = OUTPUT_DIR / "nsrs"
@@ -153,6 +174,15 @@ def get_batch_date(source_system_cd: str) -> date:
     if hit.empty:
         raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
     return pd.Timestamp(hit.iloc[0]).date()
+
+
+# ============================================================================
+# HELPER: SCHEDULE CHECK (report-date driven)
+# ============================================================================
+def is_scheduled_run(report_date: date) -> bool:
+    """True when report_date's day-of-month / month is in RUN_SCHEDULE."""
+    months = RUN_SCHEDULE.get(report_date.day)
+    return months is not None and report_date.month in months
 
 
 # ============================================================================
@@ -235,6 +265,14 @@ def convert_input(sas_path: Path, tag: str) -> Path:
 print("Step 1: Deriving report date (REPTDAT1)...")
 
 REPTDATE = get_batch_date(BATCH_SOURCE)
+
+if not is_scheduled_run(REPTDATE):
+    print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
+          f"run date. Exiting without processing.")
+    _TMP.cleanup()
+    sys.exit(0)
+
+REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  (01, 16, 23, 30)
 SDESC   = "PUBLIC ISLAMIC BANK BERHAD"
 RDATE   = REPTDATE.strftime("%d/%m/%y")   # DDMMYY8.
 RYEAR   = REPTDATE.strftime("%Y")          # YEAR4.
@@ -284,8 +322,8 @@ print(f"  REPTMON   : {REPTMON}")
 print(f"  REPTYEAR  : {REPTYEAR}")
 print(f"  RPDATE    : {RPDATE}")
 
-INPUT_BNM_ELW_DIR    = BNM_ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
-INPUT_BNMB_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
+INPUT_BNM_ELW_DIR    = ELW_PATH / f"{REPTYEAR}" / "pibb"    # bnm_elw      (also used by PIBELQ)
+INPUT_BNMB_ELW_DIR   = ELW_PATH / f"{REPTYEAR}" / "pbb"     # bnmb_elw     (used by PIBELQ)
 
 # ============================================================================
 # STEP 3: OUTPUT FILE NAMES 
