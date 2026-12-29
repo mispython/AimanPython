@@ -59,7 +59,8 @@ DEQ_DIR     = INPUT_DIR / "eq_d"                            # UTFX (.sas7bdat)
 IDEQ_DIR    = INPUT_DIR / "ieq_d"                           # IUTFX (.sas7bdat)
 
 HOST_DIR    = Path("/host_pq/mis")
-TEXT_DIR    = HOST_DIR / "input/textfile"                   # DPGIA, EQ, IEQ (.txt)
+TEXT_DIR    = HOST_DIR / "input/textfile/dp/gia"            # DPGIA (.txt)
+EQNID_DIR   = Path("/sasdata/rawdata/eq")                   # EQ, IEQ (.txt)
 
 EGOLD_DIR   = Path("/exdwh/host/ebnk")                      # EFORATE + legacy DCMG master (.sas7bdat)
 
@@ -96,10 +97,6 @@ DFI_CODES = ('02', '03', '07', '10', '12', '81', '82', '83', '84', '01')
 # ============================================================================
 # HELPERS: CACHE
 # ============================================================================
-# def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-#     return cache_path.exists() and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-
-
 def _sas_type_to_arrow(dtype) -> pa.DataType:
     if dtype == "object" or pd.api.types.is_string_dtype(dtype):
         return pa.string()
@@ -127,19 +124,6 @@ def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
     if writer:
         writer.close()
     print(f"  [{tag}] Done - {total:,} rows cached.")
-
-
-# def _load_cached(sas_path: Path, tag: str) -> Path:
-#     # Cache name = parent folder + file stem, so same-named files in different
-#     # folders never share a cache.
-#     if not sas_path.exists():
-#         raise FileNotFoundError(f"[{tag}] input not found: {sas_path}")
-#     cache_path = CACHE_DIR / f"{sas_path.parent.name}_{sas_path.stem}.parquet"
-#     if _cache_is_fresh(sas_path, cache_path):
-#         print(f"  [{tag}] Cache fresh - skipping conversion.")
-#     else:
-#         _sas_to_parquet(sas_path, cache_path, tag)
-#     return cache_path
 
 
 def _load_cached(sas_path: Path, tag: str) -> Path:
@@ -190,7 +174,8 @@ def _read_dp_batch_date() -> date:
     return (datetime(1960, 1, 1) + timedelta(seconds=float(v))).date()   # raw SAS datetime
 
 reptdate       = _read_dp_batch_date()
-# reptdate       = date(2026, 10, 19)
+# reptdate       = date(2026, 11, 30)                # UAT testing date
+REPTYYYY       = reptdate.strftime("%Y")           # 4-digit year
 REPTYEAR       = reptdate.strftime("%y")           # 2-digit year
 REPTMON        = reptdate.strftime("%m")
 REPTDAY        = reptdate.strftime("%d")
@@ -204,9 +189,12 @@ print(f"  REPTMON={REPTMON}  REPTDAY={REPTDAY}  REPTYEAR={REPTYEAR}")
 # PHYSICAL INPUTS  (one line per file; change each path independently)
 # ============================================================================
 # --- text files, GDG (0) = latest generation, fixed name ---
-INPUT_EQ_FILE    = TEXT_DIR / "PBB_EQNID.txt"       # //EQ    DD SAP.PBB.EQNID.TXT(0)
-INPUT_IEQ_FILE   = TEXT_DIR / "PIBB_EQNID.txt"      # //IEQ   DD SAP.PIBB.EQNID.TXT(0)
-INPUT_DPGIA_FILE = TEXT_DIR / "DPGIA.txt"           # //DPGIA DD RBP2.B033.PBGIA.DLYPOS.RPT(0)
+# INPUT_EQ_FILE    = TEXT_DIR / f"PBB_EQNID_{REPTYEAR}{REPTMON}{REPTDAY}.txt"       # //EQ    DD SAP.PBB.EQNID.TXT(0)
+# INPUT_IEQ_FILE   = TEXT_DIR / f"PIBB_EQNID_{REPTYEAR}{REPTMON}{REPTDAY}.txt"      # //IEQ   DD SAP.PIBB.EQNID.TXT(0)
+
+INPUT_EQ_FILE    = EQNID_DIR / f"UTNIDMIS_{REPTYYYY}{REPTMON}{REPTDAY}.txt"             # //EQ    DD SAP.PBB.EQNID.TXT(0)
+INPUT_IEQ_FILE   = EQNID_DIR / "pibb" / f"UTINIDMIS_{REPTYYYY}{REPTMON}{REPTDAY}.txt"   # //IEQ   DD SAP.PIBB.EQNID.TXT(0)
+INPUT_DPGIA_FILE = TEXT_DIR  / f"DPGIA_{REPTYEAR}{REPTMON}{REPTDAY}.txt"           # //DPGIA DD RBP2.B033.PBGIA.DLYPOS.RPT(0)
 
 # # --- text files, GDG (0) = latest generation, fixed name ---
 # INPUT_EQ_FILE    = HOST_DIR / "PBB_EQNID.txt"       # //EQ    DD SAP.PBB.EQNID.TXT(0)
@@ -715,16 +703,6 @@ def _stack_month() -> pl.DataFrame:
         .unique(subset=["REPTDATE"], keep="first", maintain_order=True)
         .sort("REPTDATE")
     )
-
-
-# def _recompute_pmmd_for(d: date) -> Optional[dict]:
-#     """Recompute the 6 PMMD columns of date d from that day's own UTFX / IUTFX."""
-#     u_sas, i_sas = _utfx_file(d), _iutfx_file(d)
-#     if not (u_sas.exists() and i_sas.exists()):
-#         return None
-#     u_cache = _load_cached(u_sas, f"UTFX {d:%y%m%d}")
-#     i_cache = _load_cached(i_sas, f"IUTFX {d:%y%m%d}")
-#     return _pmmd_thousands(_pmmd_raw(u_cache, i_cache, d))
 
 
 def _recompute_pmmd_for(d: date) -> Optional[dict]:
