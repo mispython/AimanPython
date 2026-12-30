@@ -3,19 +3,13 @@
 Program : EIBDTP5J.py
 Purpose : Driver job for the Daily Top 50 Depositors RM & FCY report.
           Mirrors the JCL job EIBDTP5J, which performs no report logic
-          itself — it only executes step EIBDTP50 (the SAS609 report
+          itself - it only executes step EIBDTP50 (the SAS609 report
           program). Runs AFTER EIBDDEPF.
 
-          //*----------------------------------------------
-          //* FTP REPORTS TO DATAWAREHOUSE SERVER
-          //*----------------------------------------------
-          //*RUNSFTP  EXEC COZBATCH  (disabled in source JCL — every line
-          //*                        commented out — not converted)
-          //*----------------------------------------------
-          //* FTP HOST DATASETS TO DATA REPORT REPOSITORY SYSTEM (DRR)
-          //*----------------------------------------------
-          //RUNSFTP  EXEC COZBATCH   (active step — intentionally omitted
-                                      here per current scope)
+          The inputs, temporary parquet conversion, report generation and the
+          SFTP to the Data Report Repository (JCL step RUNSFTP) are all done
+          in EIBDTP50.py (main program). The disabled "FTP REPORTS TO
+          DATAWAREHOUSE SERVER" step is kept as comments in EIBDTP50.py.
 """
 
 import EIBDTP50
