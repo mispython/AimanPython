@@ -9,7 +9,7 @@ Invoke  : JCL job EIBDLIQP (SAS609 step). Owns ALL physical input paths
           resolving/caching its own inputs independently, since DALWPBBD
           in particular is shared by several unrelated jobs whose input
           dates vary.
-
+-
 Dependencies:
     DALWPBBD.build_savg_curn_dept(...) -> BNM_SAVG / BNM_CURN / BNM_DEPT
     EIBDRLFM.run_eibdrlfm(...)         -> FISS / NSRS report lines,
@@ -37,18 +37,24 @@ JCL notes reproduced as comments (not executed):
 """
 
 import gc
+import re
 import sys
 import tempfile
+import pyreadstat
 from pathlib import Path
 from datetime import date
 
+import time
 import duckdb
 import pandas as pd
 import polars as pl
 import paramiko
+import numpy as np
 import pyarrow as pa
 import saspy
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from pandas.io.sas.sas_constants import sas_date_formats, sas_datetime_formats
 
 from DALWPBBD import build_savg_curn_dept
 from EIBDRLFM import run_eibdrlfm
@@ -249,7 +255,7 @@ FD_PIBB_CACHE      = CACHE_DIR / "fd_pibb.parquet"
 
 # ---- Outputs ----------------------------------------------------------------
 # Production Path
-BASE_OUTPUT_DIR = Path("host_pq/mis")
+BASE_OUTPUT_DIR = Path("/host_pq/mis")
 OUTPUT_DIR      = BASE_OUTPUT_DIR / "output" / "report" / "EIBDLIQP"
 LCR_OUTPUT_DIR  = Path("/exdwh/host/lcr") / "d_sasdata"           # SAP.PBB.LCR.SASDATA.DAILY(+1)
 NLF_OUTPUT_DIR  = Path("/exdwh/host") / "d_nlf"                   # SAP.PBB.NLF.DAILY
@@ -271,7 +277,6 @@ for d in (BASE_OUTPUT_DIR, OUTPUT_DIR, LCR_OUTPUT_DIR, NLF_OUTPUT_DIR):
 # for d in (LCR_OUTPUT_DIR, NLF_OUTPUT_DIR):
 #     d.mkdir(parents=True, exist_ok=True)
 
-CHUNK_ROWS = 500_000
 # saspy configuration name (sascfg_personal.py). Leave None to use the default
 # configuration; set it to the same name you use in your other saspy programs.
 SASPY_CFGNAME = None
@@ -283,7 +288,7 @@ SASPY_CFGNAME = None
 # (and FORATE_MAP) are reused.
 # ============================================================================
 # Production Path
-BASE_OUTPUT_DIR     = Path("host_pq/mis")
+BASE_OUTPUT_DIR     = Path("/host_pq/mis")
 OUTPUT_DIR_PIBB     = BASE_OUTPUT_DIR / "output" / "report" / "EIIDLIQP"
 LCR_OUTPUT_DIR_PIBB  = Path("/exdwh/host/lcr") / "d_sasdata" / "pibb"       # SAP.PIBB.LCR.SASDATA.DAILY(+1)
 NLF_OUTPUT_DIR_PIBB  = Path("/exdwh/host") / "d_nlf" / "pibb"               # SAP.PIBB.NLF.DAILY
@@ -309,24 +314,21 @@ for d in (BASE_OUTPUT_DIR, OUTPUT_DIR_PIBB, LCR_OUTPUT_DIR_PIBB, NLF_OUTPUT_DIR_
 # LCR / NLF DD equivalents: LIBNAME <libref> '<out_dir>'; DATA <libref>.<stem>;
 # ============================================================================
 def _persist_sas_datasets(frames: dict, out_dir: Path, libref: str) -> None:
-    """Write each DataFrame as <out_dir>/<stem>.sas7bdat through saspy.
-
-    One SAS session per call; it is always closed, even on failure.
-    """
+    """Write each DataFrame as <out_dir>/<stem>.sas7bdat through saspy."""
     out_dir.mkdir(parents=True, exist_ok=True)
     sas = saspy.SASsession(**({"cfgname": SASPY_CFGNAME} if SASPY_CFGNAME else {}))
     try:
         sas.saslib(libref, path=str(out_dir))
         for stem, df in frames.items():
-            # SAS character missing is blank, so null text is written as ''.
-            # Numeric nulls become NaN and are stored as SAS missing (.).
+            started = time.perf_counter()
             pdf = df.with_columns(pl.col(pl.Utf8).fill_null("")).to_pandas()
             sas.df2sd(pdf, table=stem, libref=libref)
             if not sas.exist(table=stem, libref=libref):
                 raise RuntimeError(
                     f"Failed to write SAS dataset {libref}.{stem} in {out_dir}"
                 )
-            print(f"  SAS dataset written: {libref}.{stem} ({len(pdf):,} rows) -> {out_dir}")
+            print(f"  SAS dataset written: {libref}.{stem} ({len(pdf):,} rows, "
+                  f"{time.perf_counter() - started:,.0f}s) -> {out_dir}")
     finally:
         sas.endsas()
 
@@ -334,49 +336,104 @@ def _persist_sas_datasets(frames: dict, out_dir: Path, libref: str) -> None:
 # ============================================================================
 # STEP 2: CACHE ALL .sas7bdat INPUTS TO PARQUET
 # ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
+# ============================================================================
+# FAST .sas7bdat -> PARQUET (pyreadstat, column pruning)
+# ============================================================================
+PRUNED_CHUNK_ROWS = 2_000_000      # when only selected columns are read
+FULL_CHUNK_ROWS   = 500_000        # when all columns are read (memory limit)
+SAS_EPOCH_OFFSET  = 315_619_200    # seconds between 1960-01-01 and 1970-01-01
+
+
+def _arrow_type(sas_format, readstat_type: str) -> pa.DataType:
+    """Arrow type for one SAS column, following pd.read_sas date handling."""
+    if readstat_type == "string":
+        return pa.string()
+    name = re.sub(r"\d*\.?\d*$", "", str(sas_format).upper())
+    if name in sas_date_formats:
+        return pa.timestamp("s")
+    if name in sas_datetime_formats:
+        return pa.timestamp("us")
+    return pa.float64()
+
+
+def _to_arrow(series, dtype: pa.DataType):
+    """Convert one pyreadstat column; blank text and SAS missing become null."""
+    if pa.types.is_string(dtype):
+        arr = pa.array(series, type=dtype, from_pandas=True)
+        return pc.if_else(pc.equal(arr, ""), pa.scalar(None, dtype), arr)
+
+    values = series.to_numpy(dtype="float64", na_value=np.nan)
+    if pa.types.is_float64(dtype):
+        return pa.array(values, type=dtype, from_pandas=True)
+
+    mask = np.isnan(values)
+    filled = np.where(mask, 0.0, values)
+    if dtype.unit == "s":      # SAS date (days)
+        ints = filled.astype("int64") * 86_400 - SAS_EPOCH_OFFSET
+    else:                      # SAS datetime (seconds)
+        ints = np.round((filled - SAS_EPOCH_OFFSET) * 1_000_000).astype("int64")
+    return pa.array(ints, type=dtype, mask=mask)
+
+
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
+                   required=None, optional=()) -> None:
+    """
+    Stream a .sas7bdat into Parquet.
+    required=None reads all columns. Otherwise only 'required' plus any
+    'optional' columns that exist are read (output names in upper case).
+    """
+    if not sas_path.exists():
+        raise FileNotFoundError(f"[{tag}] Input file not found: {sas_path}")
+
+    _, meta = pyreadstat.read_sas7bdat(
+        str(sas_path), metadataonly=True, encoding="latin1"
     )
+    actual = {c.upper(): c for c in meta.column_names}
 
-
-def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    writer = None
-    schema = None
-    total = 0
-    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
-    for chunk in reader:
-        if schema is None:
-            fields = []
-            for col, dtype in chunk.dtypes.items():
-                if dtype == 'object':
-                    pa_type = pa.string()
-                elif pd.api.types.is_integer_dtype(dtype):
-                    pa_type = pa.int64()
-                elif pd.api.types.is_float_dtype(dtype):
-                    pa_type = pa.float64()
-                else:
-                    pa_type = pa.from_numpy_dtype(dtype)
-                fields.append(pa.field(col, pa_type))
-            schema = pa.schema(fields)
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        table = pa.Table.from_pandas(chunk, schema=schema, preserve_index=False)
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done - {total:,} rows cached.")
-
-
-def _load_cached(sas_path: Path, cache_path: Path, tag: str) -> Path:
-    if _cache_is_fresh(sas_path, cache_path):
-        print(f"  [{tag}] Cache fresh - skipping conversion.")
+    if required is None:
+        wanted = names = list(meta.column_names)
+        chunk_rows = FULL_CHUNK_ROWS
     else:
-        _sas_to_parquet(sas_path, cache_path, tag)
+        missing = [c for c in required if c not in actual]
+        if missing:
+            raise KeyError(f"[{tag}] {sas_path.name} is missing columns: {missing}")
+        names = [c for c in [*required, *optional] if c in actual]
+        wanted = [actual[c] for c in names]
+        chunk_rows = PRUNED_CHUNK_ROWS
+
+    schema = pa.schema([
+        (name, _arrow_type(meta.original_variable_types.get(col),
+                           meta.readstat_variable_types[col]))
+        for name, col in zip(names, wanted)
+    ])
+
+    print(f"  [{tag}] Converting {sas_path.name} "
+          f"({len(wanted)} of {len(meta.column_names)} columns) ...")
+    total = 0
+    with pq.ParquetWriter(parquet_path, schema, compression="snappy") as writer:
+        for chunk, _meta in pyreadstat.read_file_in_chunks(
+            pyreadstat.read_sas7bdat,
+            str(sas_path),
+            chunksize=chunk_rows,
+            usecols=wanted,
+            encoding="latin1",
+            disable_datetime_conversion=True,
+        ):
+            arrays = [_to_arrow(chunk[col], field.type)
+                      for col, field in zip(wanted, schema)]
+            writer.write_table(pa.Table.from_arrays(arrays, schema=schema))
+            total += len(chunk)
+            del chunk, arrays
+            gc.collect()
+
+    if total == 0:
+        raise ValueError(f"[{tag}] No rows read from {sas_path}")
+    print(f"  [{tag}] Done - {total:,} rows.")
+
+
+def _load_cached(sas_path: Path, cache_path: Path, tag: str, required=None) -> Path:
+    """Convert one input into this run's temporary Parquet folder."""
+    sas_to_parquet(sas_path, cache_path, tag, required)
     return cache_path
 
 
@@ -418,14 +475,19 @@ def _build_cisdp_combined(sa_cache: Path, fd_cache: Path, out_cache: Path, tag: 
 
 
 print("\nStep 2: Caching input SAS datasets to Parquet...")
-_load_cached(INPUT_SAVING_FILE,  SAVING_CACHE_FULL,  "SAVING")
-_load_cached(INPUT_CURRENT_FILE, CURRENT_CACHE_FULL, "CURRENT")
-_load_cached(INPUT_FD_CERT_FILE, FD_CERT_CACHE,      "FD-CERT")
-_load_cached(INPUT_FD_ACCT_FILE, FD_ACCT_CACHE,      "FD-ACCT")
-_load_cached(INPUT_FORATE_FILE,  FORATE_CACHE,       "FORATE")
-_load_cached(INPUT_CISDP_SA_FILE, CISDP_SA_CACHE,    "CISDP-SA")
-_load_cached(INPUT_CISDP_FD_FILE, CISDP_FD_CACHE,    "CISDP-FD")
-_build_cisdp_combined(CISDP_SA_CACHE, CISDP_FD_CACHE, CISDP_CACHE, "CISDP")
+# All columns: these are consumed inside DALWPBBD / EIBDRLFM
+_load_cached(INPUT_SAVING_FILE,   SAVING_CACHE_FULL,  "SAVING")
+_load_cached(INPUT_CURRENT_FILE,  CURRENT_CACHE_FULL, "CURRENT")
+_load_cached(INPUT_FD_CERT_FILE,  FD_CERT_CACHE,      "FD-CERT")
+# Pruned: only these columns are used
+_load_cached(INPUT_FD_ACCT_FILE,  FD_ACCT_CACHE,      "FD-ACCT",
+             ["ACCTNO", "NAME", "ENTITY_CD"])
+_load_cached(INPUT_FORATE_FILE,   FORATE_CACHE,       "FORATE",
+             ["CURCODE", "SPOTRATE", "REPTDATE"])
+_load_cached(INPUT_CISDP_SA_FILE, CISDP_SA_CACHE,     "CISDP-SA",
+             ["ACCTNO", "CUSTNO"])
+_load_cached(INPUT_CISDP_FD_FILE, CISDP_FD_CACHE,     "CISDP-FD",
+             ["ACCTNO", "CUSTNO"])
 
 # ============================================================================
 # STEP 2b: Split raw caches into PBB / PIBB entity-specific parquets
