@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Program : EIBDOFCY.py
-Purpose : Outstanding FCY Loan, CA and FD (Indiv and Non-Indiv) —  FCY
+Purpose : Outstanding FCY Loan, CA and FD (Indiv and Non-Indiv) - FCY
 """
 
 import polars as pl
@@ -12,6 +12,8 @@ from datetime import date
 
 import tempfile
 import gc
+import sys
+import paramiko
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -67,10 +69,15 @@ CURR_PATH     = DEPOSIT_PATH / f"intg_dp_acct_current_d{REPTDAY}.sas7bdat"
 OUTPUT_DIR    = Path("/host_pq/mis/output/report") / "EIBDOFCY"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# SFTP (DRR - Data Report Repository System)
+SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+DRR_HOST_DESC     = "Data Report Repository (DRR)"
+DRR_REMOTE_DIR    = "TD/INTERBANK/CFTWG"
+
 """
-FD_PATH      : DEPO.FD      — FD dataset (.sas7bdat); WHERE CURCODE NE 'MYR'
-CURR_PATH    : DEPO.CURRENT — CA dataset (.sas7bdat); WHERE CURCODE NE 'MYR'
-LN_NOTE_PATH : LOAN.LNNOTE  — loan note dataset (.sas7bdat); WHERE CURCODE NE 'MYR'
+FD_PATH      : DEPO.FD      - FD dataset (.sas7bdat); WHERE CURCODE NE 'MYR'
+CURR_PATH    : DEPO.CURRENT - CA dataset (.sas7bdat); WHERE CURCODE NE 'MYR'
+LN_NOTE_PATH : LOAN.LNNOTE  - loan note dataset (.sas7bdat); WHERE CURCODE NE 'MYR'
 """
 
 REQUIRED_FD_COLUMNS   = {"CUSTCODE", "CURCODE", "CURBAL", "ENTITY_CD"}
@@ -78,7 +85,7 @@ REQUIRED_CURR_COLUMNS = {"CUSTCODE", "CURCODE", "CURBAL", "ENTITY_CD"}
 REQUIRED_LN_COLUMNS   = {"CUSTCODE", "CURCODE", "CURBAL", "ENTITY_CD"}
 
 # =============================================================================
-# Helper — read one .sas7bdat and return a Polars DataFrame
+# Helper - read one .sas7bdat and return a Polars DataFrame
 # =============================================================================
 # def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
 #     return cache_path.exists() and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
@@ -209,10 +216,11 @@ def _read_sas_via_parquet(sas_path: Path, required: set[str], tag: str) -> pl.Da
 
 # =============================================================================
 # DATA FD  (SET DEPO.FD; WHERE CURCODE NE 'MYR')
-# Only FCY FD records are needed — sourced from FD_FCY_PATH.
+# Only FCY FD records are needed - sourced from FD_FCY_PATH.
 # DEPO.FD (MYR-only records) is excluded per WHERE CURCODE NE 'MYR'.
 # =============================================================================
-_read_sas_via_parquet(FD_PATH, REQUIRED_FD_COLUMNS, "FD")
+# _read_sas_via_parquet(FD_PATH, REQUIRED_FD_COLUMNS, "FD")
+_fd_raw = _read_sas_via_parquet(FD_PATH, REQUIRED_FD_COLUMNS, "FD")
 
 fd_raw = (
     _fd_raw
@@ -258,7 +266,8 @@ fd_summary = (
 # =============================================================================
 # DATA CURR  (SET DEPO.CURRENT; WHERE CURCODE NE 'MYR')
 # =============================================================================
-_read_sas_via_parquet(CURR_PATH, REQUIRED_CURR_COLUMNS, "CURR")
+# _read_sas_via_parquet(CURR_PATH, REQUIRED_CURR_COLUMNS, "CURR")
+_curr_raw = _read_sas_via_parquet(CURR_PATH, REQUIRED_CURR_COLUMNS, "CURR")
 
 curr_raw = (
     _curr_raw
@@ -307,7 +316,8 @@ curr_summary.write_csv(OUTPUT_DIR / "CURR.csv")
 # =============================================================================
 # DATA LOAN  (SET LOAN.LNNOTE; WHERE CURCODE NE 'MYR')
 # =============================================================================
-_read_sas_via_parquet(LN_NOTE_PATH, REQUIRED_LN_COLUMNS, "LN_NOTE")
+# _read_sas_via_parquet(LN_NOTE_PATH, REQUIRED_LN_COLUMNS, "LN_NOTE")
+_loan_raw = _read_sas_via_parquet(LN_NOTE_PATH, REQUIRED_LN_COLUMNS, "LN_NOTE")
 
 loan_raw = (
     _loan_raw
@@ -374,7 +384,7 @@ _IND_HEADERS = {
     "F": "NON INDIVIDUAL - FCY LOAN",
 }
 
-out_txt = OUTPUT_DIR / f"OutstandingFCY_{REPTDATE:%d%m%Y}.txt"
+out_txt = OUTPUT_DIR / f"OutstandingFCY_{REPTDATE:%d%m%Y}.xls"
 
 with open(out_txt, "w", encoding="utf-8") as f:
 
@@ -528,7 +538,113 @@ with open(out_txt, "a", encoding="utf-8") as f:
         f"{totcln:>20,.2f}\n"
     )
 
-print(f"\n EIBDOFCY completed — report date {RDATE}, output: {out_txt} \n")
+# =============================================================================
+# SFTP HELPERS
+# =============================================================================
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row from ctl_dwh_sftp_info.sas7bdat."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl = pd.read_sas(SFTP_CONTROL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError(
+            "SFTP control file is missing columns: " + ", ".join(missing_columns)
+        )
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}"
+        )
+
+    row = rows.iloc[0]
+
+    # SAS character values can contain fixed-width padding.
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id = clean(row["SFTP_ID"])
+    sftp_pw = clean(row["SFTP_PW"])
+    host_ip = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (
+            ("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)
+        ) if not value
+    ]
+    if empty_values:
+        raise RuntimeError(
+            f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}"
+        )
+
+    return sftp_id, sftp_pw, host_ip, host_key
+
+
+def sftp_upload_to_drr(local_path: Path, remote_name: str) -> None:
+    """
+    Upload the report to DRR. Equivalent of the JCL RUNSFTP step:
+        //RUNSFTP  EXEC COZBATCH
+        //CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(DRR#SFTP)
+        lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
+        lzopts linerule=$lr
+        cd TD/INTERBANK/CFTWG
+        put //SAP.PBB.EIBDOFCY.DAILY  OutstandingFCY_%ODD.%OMM.%OYYYY..xls
+        EOB
+    """
+    sftp_id, sftp_pw, host_ip, host_key = get_sftp_info(DRR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    # HOST_KEY is available but its stored format is not confirmed;
+    # AutoAddPolicy is used until strict host-key pinning is agreed with infra.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    try:
+        sftp = ssh.open_sftp()
+        try:
+            try:
+                sftp.chdir(DRR_REMOTE_DIR)
+            except IOError:
+                sys.exit(f"Aborting: Remote DRR folder '{DRR_REMOTE_DIR}' not found")
+            print(f"  SFTP upload: {local_path.name} -> {DRR_REMOTE_DIR}/{remote_name}")
+            sftp.put(str(local_path), remote_name)
+        finally:
+            sftp.close()
+    finally:
+        ssh.close()
+    print("  DRR upload complete.")
+
+
+# =============================================================================
+# FTP TO SAS DATAWAREHOUSE  (commented out in the original JCL)
+# =============================================================================
+# //*%OPC SCAN
+# //*%OPC SETVAR TODD=(ODD - 61CD)
+# //*%OPC SETVAR TOMM=(OMM - 61CD)
+# //*%OPC SETVAR TOYYYY=(OYYYY - 61CD)
+# //*RUNSFTP  EXEC COZBATCH
+# //*CMD.SYSUT1 DD DISP=SHR,DSN=OPER.PBB.PARMLIB(CSASSFTP)
+# //*lzopts servercp=$servercp,notrim,overflow=trunc,mode=text
+# //*lzopts linerule=$lr
+# //*cd TextFile/TD/PBB/CFTWG
+# //*put //SAP.PBB.EIBDOFCY.DAILY  OutstandingFCY_%ODD.%OMM.%OYYYY..xls
+# //*- rm OutstandingFCY_%TODD.%TOMM.%TOYYYY..xls
+
+# =============================================================================
+# SFTP REPORT TO DATA REPORT REPOSITORY SYSTEM (DRR)
+# Remote name = OutstandingFCY_%ODD.%OMM.%OYYYY..xls  ->  OutstandingFCY_DDMMYYYY.xls
+# (date from the DP batch control file, same as the local file name)
+# =============================================================================
+print("\nUploading report to DRR via SFTP...")
+sftp_upload_to_drr(out_txt, f"OutstandingFCY_{REPTDATE:%d%m%Y}.xls")
+
+print(f"\n EIBDOFCY completed - report date {RDATE}, output: {out_txt} \n")
 
 # with open(out_txt, "rb") as f:
 #     content = f.read(1000)
