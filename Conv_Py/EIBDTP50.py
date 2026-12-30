@@ -10,27 +10,128 @@ Purpose  : Produce reports - Top 50 Depositor (Daily RM & FCY).
 Activated by EIBDTP5J.py
 """
 
-import os
+import atexit
 import gc
+import os
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
 import duckdb
 import pandas as pd
+import paramiko
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pathlib import Path
-
-from REPTDATE import get_reptdate_values
-from input_date import get_latest_file
-from output_date import build_output_file
 
 # Dependency: PBBDPFMT (shared format module, already converted separately).
 # Only caprod_format() and saprod_format() are imported because the SAS body
 # only contains PUT(PRODUCT,CAPROD.) and PUT(PRODUCT,SAPROD.) calls. FDPROD/
-# FDDENOM etc. are NOT imported — no PUT(var,FDPROD.) call exists in this program.
+# FDDENOM etc. are NOT imported - no PUT(var,FDPROD.) call exists in this program.
 from PBBDPFMT import caprod_format, saprod_format
 
 # ============================================================================
-# PATH CONFIGURATION        
+# CONTROL FILE CONFIGURATION
+# ============================================================================
+CTL_BATCH_DTTM    = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+BATCH_SOURCE      = "DP"          # SOURCE_SYSTEM_CD used for the report date
+
+
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the batch control file."""
+    if not CTL_BATCH_DTTM.exists():
+        raise FileNotFoundError(f"Batch date control file not found: {CTL_BATCH_DTTM}")
+
+    ctl = pd.read_sas(CTL_BATCH_DTTM, format="sas7bdat", encoding="latin1")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(
+            f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}"
+        )
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def get_sftp_info(host_desc: str):
+    """Read one SFTP configuration row from the DWH SFTP control file."""
+    if not SFTP_CONTROL_FILE.exists():
+        raise FileNotFoundError(f"SFTP control file not found: {SFTP_CONTROL_FILE}")
+
+    ctl = pd.read_sas(SFTP_CONTROL_FILE, format="sas7bdat", encoding="utf-8")
+    ctl.columns = [str(c).upper().strip() for c in ctl.columns]
+
+    required = {"HOST_DESC", "SFTP_ID", "SFTP_PW", "HOST_IP"}
+    missing_columns = sorted(required.difference(ctl.columns))
+    if missing_columns:
+        raise RuntimeError(
+            "SFTP control file is missing columns: " + ", ".join(missing_columns)
+        )
+
+    descriptions = ctl["HOST_DESC"].fillna("").astype(str).str.strip()
+    rows = ctl[descriptions.eq(host_desc)]
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"Expected exactly one SFTP row for '{host_desc}'; found {len(rows)}"
+        )
+
+    row = rows.iloc[0]
+
+    # SAS character values can contain fixed-width padding.
+    clean = lambda value: "".join(str(value).split()) if pd.notna(value) else ""
+    sftp_id  = clean(row["SFTP_ID"])
+    sftp_pw  = clean(row["SFTP_PW"])
+    host_ip  = clean(row["HOST_IP"])
+    host_key = clean(row["HOST_KEY"]) if "HOST_KEY" in ctl.columns else ""
+
+    empty_values = [
+        name for name, value in (
+            ("SFTP_ID", sftp_id), ("SFTP_PW", sftp_pw), ("HOST_IP", host_ip)
+        ) if not value
+    ]
+    if empty_values:
+        raise RuntimeError(
+            f"SFTP row for '{host_desc}' has blank values: {', '.join(empty_values)}"
+        )
+    return sftp_id, sftp_pw, host_ip, host_key
+
+
+# ============================================================================
+# STEP 1: REPORT DATE  (DP batch date from ctl_dwh_batch_dttm.sas7bdat)
+# CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));
+# CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY8.));
+# ============================================================================
+print("Step 1: Deriving report date from batch control (DP)...")
+
+reptdate = get_batch_date(BATCH_SOURCE)
+
+RDATE    = reptdate.strftime("%d/%m/%y")   # DDMMYY8.
+REPTYEAR = reptdate.strftime("%Y")         # YEAR4.
+REPTYY   = reptdate.strftime("%y")         # 2-digit year (file name token)
+REPTMON  = reptdate.strftime("%m")         # Z2.
+REPTDAY  = reptdate.strftime("%d")         # Z2.
+
+# SELECT(DAY(REPTDATE)); WHEN(8)->1 WHEN(15)->2 WHEN(22)->3 OTHERWISE->4
+# (exact-day match, NOT a range test). NOWK is computed for fidelity but is
+# not referenced anywhere else in the original SAS program body.
+_day = reptdate.day
+if _day == 8:
+    NOWK = "1"
+elif _day == 15:
+    NOWK = "2"
+elif _day == 22:
+    NOWK = "3"
+else:
+    NOWK = "4"
+
+print(f"  Report date : {RDATE}")
+print(f"  REPTYEAR    : {REPTYEAR}  REPTMON: {REPTMON}  REPTDAY: {REPTDAY}  NOWK: {NOWK}")
+
+# ============================================================================
+# PATH CONFIGURATION
 # ============================================================================
 # Production Path
 INPUT_DEPOSIT_DIR   = Path("/sas/deposit/dwh/integration")
@@ -39,24 +140,41 @@ FD_FILE             = INPUT_DEPOSIT_DIR / f"intg_dp_acct_fd_d{REPTDAY}.sas7bdat"
 SAVING_FILE         = INPUT_DEPOSIT_DIR / f"intg_dp_acct_saving_d{REPTDAY}.sas7bdat"
 
 # CISDP DD DSN=SAP.PBB.CISBEXT.DP / CISFD DD DSN=SAP.PBB.CRM.CISBEXT
+# CISFD is the combination of the SA and FD CIS extracts.
 CIS_DIR             = Path("/dwh/rsd_cis")
 INPUT_CISDP_FILE    = CIS_DIR / f"cisr1ca{REPTYY}{REPTMON}{REPTDAY}.sas7bdat"
 INPUT_CISFD_SA_FILE = CIS_DIR / f"cisr1sa{REPTYY}{REPTMON}{REPTDAY}.sas7bdat"
 INPUT_CISFD_FD_FILE = CIS_DIR / f"cisr1fd{REPTYY}{REPTMON}{REPTDAY}.sas7bdat"
-# INPUT_CISFD_FILE    = CIS_DIR / "enrh_exdwh_cisr1.sas7bdat"
 
 # LIST DD -> fixed filenames, no date component
 INPUT_LIST_DIR      = Path("/host_pq/mis/input/lcr/listdata")
-INPUT_MNI_LIST_FILE = INPUT_LIST_DIR / "cof_mni_depositor_list.sas7bdat" 
-INPUT_TOPDEP_FILE   = INPUT_LIST_DIR / "keep_top_dep_excl_pbb.sas7bdat" 
+INPUT_MNI_LIST_FILE = INPUT_LIST_DIR / "cof_mni_depositor_list.sas7bdat"
+INPUT_TOPDEP_FILE   = INPUT_LIST_DIR / "keep_top_dep_excl_pbb.sas7bdat"
 
-# Output directory (fixed filenames -- see note above re: GDG generations)
+# Temporary parquet area (created in Step 3, removed at the end of the program).
+# None = system temp; set a path if the default temp area is too small.
+TEMP_DIR = None
+
+# Output directory
 OUTPUT_DIR = Path("/host_pq/mis/output/report/EIBDTP5J")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 OUTPUT_FD11 = OUTPUT_DIR / f"INDVTP50@{REPTDAY}{REPTMON}{REPTYY}.txt"       # FD11TEXT (Individual)
 OUTPUT_FD12 = OUTPUT_DIR / f"CORPTP50@{REPTDAY}{REPTMON}{REPTYY}.txt"       # FD12TEXT (Corporate)
 OUTPUT_FD2  = OUTPUT_DIR / f"SUBSTP50@{REPTDAY}{REPTMON}{REPTYY}.txt"       # FD2TEXT  (Subsidiaries)
+
+# ============================================================================
+# SFTP CONFIGURATION (DRR - Data Report Repository System)
+# HOST_DESC value that identifies the DRR entry in ctl_dwh_sftp_info.sas7bdat.
+# (remote folder, local file) in the same order as the active JCL RUNSFTP step.
+# ============================================================================
+DRR_HOST_DESC = "Data Report Repository (DRR)"
+DRR_UPLOADS = [
+    ("FD-BNM REPORTING/PBB/TOP DEPOSITORS",                         OUTPUT_FD11),
+    ("/FD-BNM REPORTING/PBB/TOP DEPOSITORS/CORP DEPOSITORS",        OUTPUT_FD12),
+    ("/FD-BNM REPORTING/PBB/TOP DEPOSITORS/RETAIL DEPOSITORS",      OUTPUT_FD2),
+    ("/CPSD/CORPTP50",                                              OUTPUT_FD12),
+]
 
 
 # # Testing Path
@@ -104,136 +222,104 @@ PAGE_SIZE    = 60
 LRECL        = 133
 
 # ============================================================================
-# STEP 1: REPORT DATE  (no reptdate.parquet — derive from REPTDATE.py)
-# CALL SYMPUT('REPTYEAR',PUT(REPTDATE,YEAR4.));  -> 4-digit year
-# CALL SYMPUT('RDATE',PUT(REPTDATE,DDMMYY8.));
+# HELPER: STREAM .sas7bdat -> TEMPORARY PARQUET  (memory-efficient, once per input)
 # ============================================================================
-print("Step 1: Deriving report date...")
-
-reptdate_values = get_reptdate_values(year_format="%Y")
-reptdate = reptdate_values.reptdate
-
-RDATE    = reptdate.strftime("%d/%m/%y")   # DDMMYY8.
-REPTYEAR = reptdate_values.reptyear
-REPTMON  = reptdate_values.reptmon
-REPTDAY  = reptdate_values.reptday
-
-# SELECT(DAY(REPTDATE)); WHEN(8)->1 WHEN(15)->2 WHEN(22)->3 OTHERWISE->4
-# (exact-day match, NOT a range test). NOWK is computed for fidelity but is
-# not referenced anywhere else in the original SAS program body.
-_day = reptdate.day
-if _day == 8:
-    NOWK = "1"
-elif _day == 15:
-    NOWK = "2"
-elif _day == 22:
-    NOWK = "3"
-else:
-    NOWK = "4"
-
-print(f"  Report date : {RDATE}")
-print(f"  REPTYEAR    : {REPTYEAR}  REPTMON: {REPTMON}  REPTDAY: {REPTDAY}  NOWK: {NOWK}")
-
-# ============================================================================
-# STEP 2: RESOLVE LATEST DEPOSIT INPUT FILES
-# ============================================================================
-print("\nStep 2: Resolving latest ca / fd / sa file names...")
-
-ca_path = get_latest_file(INPUT_DEPOSIT_DIR, prefix="ca")
-fd_path = get_latest_file(INPUT_DEPOSIT_DIR, prefix="fd")
-sa_path = get_latest_file(INPUT_DEPOSIT_DIR, prefix="sa")
-
-print(f"  CA (CURRENT) : {ca_path.name}")
-print(f"  FD           : {fd_path.name}")
-print(f"  SA (SAVING)  : {sa_path.name}")
-
-# ============================================================================
-# HELPER: CACHE STAMP  (skip re-conversion if .sas7bdat hasn't changed)
-# ============================================================================
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
-# ============================================================================
-# HELPER: STREAM .sas7bdat -> PARQUET  (memory-efficient chunked conversion)
-# ============================================================================
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str) -> None:
     """Convert a large .sas7bdat to Parquet in streaming chunks."""
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
+    print(f"  [{tag}] Converting {sas_path.name} -> temporary parquet ...")
     writer    = None
     schema    = None
     total     = 0
     rows_read = 0
 
-    reader = pd.read_sas(
-        sas_path,
-        encoding="latin1",
-        chunksize=CHUNK_ROWS,
-    )
-    for chunk in reader:
-        if ROW_LIMIT and rows_read >= ROW_LIMIT:
-            break
-        if ROW_LIMIT:
-            chunk = chunk.iloc[: ROW_LIMIT - rows_read]
-        rows_read += len(chunk)
+    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
+    try:
+        for chunk in reader:
+            if ROW_LIMIT and rows_read >= ROW_LIMIT:
+                break
+            if ROW_LIMIT:
+                chunk = chunk.iloc[: ROW_LIMIT - rows_read]
+            rows_read += len(chunk)
 
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
 
-        if schema is None:
-            schema = table.schema
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        else:
-            cast_arrays = []
-            for field in schema:
-                col = table.column(field.name)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: Cannot cast '{field.name}' "
-                              f"from {col.type} to {field.type}: {e} — filling nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=schema)
+            if schema is None:
+                # Lock schema on first chunk, but never lock in a 'null' type
+                # from a chunk that happened to be blank for a text column.
+                fields = []
+                for field in table.schema:
+                    if pa.types.is_null(field.type):
+                        fields.append(pa.field(field.name, pa.string()))
+                    else:
+                        fields.append(field)
+                schema = pa.schema(fields)
+                table = table.cast(schema, safe=False)
+                writer = pq.ParquetWriter(parquet_path, schema, compression="snappy")
+            else:
+                cast_arrays = []
+                for field in schema:
+                    col = table.column(field.name)
+                    if col.type != field.type:
+                        try:
+                            col = col.cast(field.type, safe=False)
+                        except Exception as e:
+                            if pa.types.is_string(field.type):
+                                col = col.cast(pa.string(), safe=False)
+                            else:
+                                print(f"  [{tag}] WARNING: Cannot cast '{field.name}' "
+                                      f"from {col.type} to {field.type}: {e} - filling nulls")
+                                col = pa.nulls(len(col), type=field.type)
+                    cast_arrays.append(col)
+                table = pa.Table.from_arrays(cast_arrays, schema=schema)
 
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
+            writer.write_table(table)
+            total += len(chunk)
+            del chunk, table
+            gc.collect()
+    finally:
+        if writer:
+            writer.close()
 
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done — {total:,} rows cached.")
+    if writer is None:
+        raise RuntimeError(f"[{tag}] No rows read from {sas_path}")
+    print(f"  [{tag}] Done - {total:,} rows converted.")
+
 
 # ============================================================================
-# STEP 3: CACHE ALL SAS FILES TO PARQUET
+# STEP 3: CONVERT ALL SAS FILES TO TEMPORARY PARQUET (ONCE EACH)
+# The temporary folder is removed at the very end of the program (and also on
+# an abnormal exit via atexit), so no parquet is kept after the run.
 # ============================================================================
-print("\nStep 3: Caching SAS files to Parquet (if needed)...")
+print("\nStep 3: Converting SAS files to temporary Parquet...")
 
-CA_CACHE       = CACHE_DIR / f"{ca_path.stem}.parquet"
-FD_CACHE       = CACHE_DIR / f"{fd_path.stem}.parquet"
-SA_CACHE       = CACHE_DIR / f"{sa_path.stem}.parquet"
-CISDP_CACHE    = CACHE_DIR / "cisdp.parquet"
-CISFD_CACHE    = CACHE_DIR / "cisfd.parquet"
-MNILIST_CACHE  = CACHE_DIR / "cof_mni_depositor_list.parquet"
-TOPDEP_CACHE   = CACHE_DIR / "keep_top_dep_excl_pbb.parquet"
+TMP_DIR_OBJ = tempfile.TemporaryDirectory(dir=TEMP_DIR)
+atexit.register(TMP_DIR_OBJ.cleanup)
+TMP_PATH = Path(TMP_DIR_OBJ.name)
 
-for src, cache, tag in (
-    (ca_path, CA_CACHE, "CA"),
-    (fd_path, FD_CACHE, "FD"),
-    (sa_path, SA_CACHE, "SA"),
-    (INPUT_CISDP_FILE, CISDP_CACHE, "CISDP"),
-    (INPUT_CISFD_FILE, CISFD_CACHE, "CISFD"),
-    (INPUT_MNI_LIST_FILE, MNILIST_CACHE, "MNILIST"),
-    (INPUT_TOPDEP_FILE, TOPDEP_CACHE, "TOPDEP"),
-):
-    if not _cache_is_fresh(src, cache):
-        sas_to_parquet(src, cache, tag)
-    else:
-        print(f"  [{tag}] Cache fresh — skipping conversion.")
+PARQUET_REGISTRY: dict = {}
+
+
+def to_parquet_once(tag: str, sas_path: Path) -> Path:
+    """Return the temp parquet for *tag*, converting the SAS file only the first time."""
+    if tag in PARQUET_REGISTRY:
+        return PARQUET_REGISTRY[tag]
+    if not sas_path.exists():
+        raise FileNotFoundError(f"[{tag}] Input file not found: {sas_path}")
+    parquet_path = TMP_PATH / f"{tag.lower()}.parquet"
+    sas_to_parquet(sas_path, parquet_path, tag)
+    PARQUET_REGISTRY[tag] = parquet_path
+    return parquet_path
+
+
+# (names kept as *_CACHE so Steps 4-10 stay unchanged; these are temp parquet paths)
+CA_CACHE        = to_parquet_once("CA",       CURRENT_FILE)
+FD_CACHE        = to_parquet_once("FD",       FD_FILE)
+SA_CACHE        = to_parquet_once("SA",       SAVING_FILE)
+CISDP_CACHE     = to_parquet_once("CISDP",    INPUT_CISDP_FILE)
+CISFD_SA_CACHE  = to_parquet_once("CISFD_SA", INPUT_CISFD_SA_FILE)
+CISFD_FD_CACHE  = to_parquet_once("CISFD_FD", INPUT_CISFD_FD_FILE)
+MNILIST_CACHE   = to_parquet_once("MNILIST",  INPUT_MNI_LIST_FILE)
+TOPDEP_CACHE    = to_parquet_once("TOPDEP",   INPUT_TOPDEP_FILE)
 
 # ============================================================================
 # STEP 4: BUILD CISCA / CISFD  (customer master lookups)
@@ -280,7 +366,13 @@ cisfd = con.execute(f"""
         CAST(NEWIC  AS VARCHAR) AS NEWIC,
         CAST(OLDIC  AS VARCHAR) AS OLDIC,
         CAST(INDORG AS VARCHAR) AS INDORG
-    FROM read_parquet('{CISFD_CACHE}')
+    FROM (
+        SELECT CUSTNO, ACCTNO, CUSTNAME, NEWIC, OLDIC, INDORG, SECCUST
+        FROM read_parquet('{CISFD_SA_CACHE}')
+        UNION ALL
+        SELECT CUSTNO, ACCTNO, CUSTNAME, NEWIC, OLDIC, INDORG, SECCUST
+        FROM read_parquet('{CISFD_FD_CACHE}')
+    )
     WHERE SECCUST = '901'
       AND (
             CAST(ACCTNO AS BIGINT) BETWEEN 1000000000 AND 1999999999
@@ -303,10 +395,22 @@ print(f"  CISCA rows: {len(cisca):,}   CISFD rows: {len(cisfd):,}")
 # ============================================================================
 print("\nStep 5: Building CA / FD / SA datasets (product format + filter)...")
 
+# MNITB inputs are PBB only: exclude PIBB rows (null ENTITY_CD is kept, as SAS missing NE 'PIBB').
+PBB_ENTITY_FILTER = "TRIM(COALESCE(CAST(ENTITY_CD AS VARCHAR), '')) <> 'PIBB'"
+
 con = duckdb.connect(database=":memory:")
-ca_raw = con.execute(f"SELECT * FROM read_parquet('{CA_CACHE}') WHERE CAST(CURBAL AS DOUBLE) > 0").pl()
-fd_raw = con.execute(f"SELECT * FROM read_parquet('{FD_CACHE}') WHERE CAST(CURBAL AS DOUBLE) > 0").pl()
-sa_raw = con.execute(f"SELECT * FROM read_parquet('{SA_CACHE}') WHERE CAST(CURBAL AS DOUBLE) > 0").pl()
+ca_raw = con.execute(f"""
+    SELECT * FROM read_parquet('{CA_CACHE}')
+    WHERE CAST(CURBAL AS DOUBLE) > 0 AND {PBB_ENTITY_FILTER}
+""").pl()
+fd_raw = con.execute(f"""
+    SELECT * FROM read_parquet('{FD_CACHE}')
+    WHERE CAST(CURBAL AS DOUBLE) > 0 AND {PBB_ENTITY_FILTER}
+""").pl()
+sa_raw = con.execute(f"""
+    SELECT * FROM read_parquet('{SA_CACHE}')
+    WHERE CAST(CURBAL AS DOUBLE) > 0 AND {PBB_ENTITY_FILTER}
+""").pl()
 con.close()
 gc.collect()
 
@@ -337,32 +441,52 @@ print(f"  CA rows: {len(ca):,}   FD rows: {len(fd):,}   SA rows: {len(sa):,}")
 # ============================================================================
 print("\nStep 6: Merging account data with customer lookups...")
 
-def _merge_with_cis(acct_df: pl.DataFrame, cis_df: pl.DataFrame) -> pl.DataFrame:
-    """SAS MERGE acct(IN=A) cis; BY ACCTNO; IF CUSTNAME blank THEN CUSTNAME=NAME; IF A."""
-    acct_pd = acct_df.to_pandas()
-    cis_pd = cis_df.select(["ACCTNO", "CUSTNO", "CUSTNAME", "ICNO", "NEWIC", "OLDIC", "INDORG"]).to_pandas()
-    cis_pd = cis_pd.rename(columns={"CUSTNAME": "_CIS_CUSTNAME"})
+def _merge_with_cis(acct_df: pl.DataFrame, cis_df: pl.DataFrame, cis_wins: bool) -> pl.DataFrame:
+    """
+    SAS: MERGE acct(IN=A) cis; BY ACCTNO;  IF CUSTNAME='   ' THEN CUSTNAME=NAME;  IF A;
 
-    merged = acct_pd.merge(cis_pd, on="ACCTNO", how="left")
+    cis_wins=True  (CA) : MERGE CA(IN=A) CISCA    -> CIS value overwrites a same-named account
+                          column on matched rows; unmatched rows keep the account value.
+    cis_wins=False (FD/SA): MERGE CISFD FD(IN=A)  -> account value is kept for same-named columns;
+                          CIS only supplies columns the account file does not have.
+    """
+    cis_cols = [c for c in cis_df.columns if c != "ACCTNO"]
+    common   = [c for c in cis_cols if c in acct_df.columns]
 
-    # SASC/CIS CUSTNAME wins; fall back to the account's own embedded NAME
-    # field only when CIS did not supply a CUSTNAME (matches: SAS MERGE
-    # last-dataset-wins semantics with IF CUSTNAME='   ' THEN CUSTNAME=NAME).
-    if "_CIS_CUSTNAME" in merged.columns:
-        merged["CUSTNAME"] = merged["_CIS_CUSTNAME"].where(
-            merged["_CIS_CUSTNAME"].notna() & (merged["_CIS_CUSTNAME"].str.strip() != ""),
-            # NOTE: merged.get("NAME") returns None — this program's account-level
-            # parquet schema (CA/FD/SA) has no NAME field. Falls back to null rather
-            # than fabricating a name when CIS's CUSTNAME is blank.
-            merged.get("NAME"),
+    cis_r = (
+        cis_df.select(["ACCTNO"] + cis_cols)
+        .with_columns(
+            pl.col("ACCTNO").cast(acct_df.schema["ACCTNO"]),
+            pl.lit(True).alias("_IN_CIS"),
         )
-        merged.drop(columns=["_CIS_CUSTNAME"], inplace=True)
+        .rename({c: f"{c}__CIS" for c in common})
+    )
 
-    return pl.from_pandas(merged)
+    merged = acct_df.join(cis_r, on="ACCTNO", how="left")
 
-ca = _merge_with_cis(ca, cisca)
-fd = _merge_with_cis(fd, cisfd)
-sa = _merge_with_cis(sa, cisfd)
+    for c in common:
+        if cis_wins:
+            merged = merged.with_columns(
+                pl.when(pl.col("_IN_CIS"))
+                  .then(pl.col(f"{c}__CIS").cast(acct_df.schema[c], strict=False))
+                  .otherwise(pl.col(c))
+                  .alias(c)
+            )
+        merged = merged.drop(f"{c}__CIS")
+    merged = merged.drop("_IN_CIS")
+
+    # IF CUSTNAME='   ' THEN CUSTNAME=NAME;
+    merged = merged.with_columns(
+        pl.when(pl.col("CUSTNAME").is_null() | (pl.col("CUSTNAME").str.strip_chars() == ""))
+          .then(pl.col("NAME"))
+          .otherwise(pl.col("CUSTNAME"))
+          .alias("CUSTNAME")
+    )
+    return merged
+
+ca = _merge_with_cis(ca, cisca, cis_wins=True)
+fd = _merge_with_cis(fd, cisfd, cis_wins=False)
+sa = _merge_with_cis(sa, cisfd, cis_wins=False)
 
 print(f"  CA merged rows: {len(ca):,}   FD merged rows: {len(fd):,}   SA merged rows: {len(sa):,}")
 
@@ -399,18 +523,9 @@ def _split_ind_org(df: pl.DataFrame, bal_col: str) -> tuple[pl.DataFrame, pl.Dat
     org_df = remainder.filter(pl.col("INDORG") == "O")
 
     # DATA xxIND; SET xxIND; IF PURPOSE='2' THEN DO ICNO='JOINT'; CUSTNAME=NAME; END;
-    # ind_df = ind_df.with_columns([
-    #     pl.when(pl.col("PURPOSE") == "2").then(pl.lit("JOINT")).otherwise(pl.col("ICNO")).alias("ICNO"),
-    #     pl.when(pl.col("PURPOSE") == "2").then(pl.col("NAME")).otherwise(pl.col("CUSTNAME")).alias("CUSTNAME"),
-    # ])
-
     ind_df = ind_df.with_columns([
         pl.when(pl.col("PURPOSE") == "2").then(pl.lit("JOINT")).otherwise(pl.col("ICNO")).alias("ICNO"),
-        # NOTE: SAS source sets CUSTNAME=NAME here, but this program's actual
-        # parquet schema has no NAME field (only CUSTNAME, already populated from
-        # the CIS merge in Step 6). Retaining CUSTNAME as-is instead of
-        # fabricating a NAME value.
-        pl.col("CUSTNAME"),
+        pl.when(pl.col("PURPOSE") == "2").then(pl.col("NAME")).otherwise(pl.col("CUSTNAME")).alias("CUSTNAME"),
     ])
 
     # PROC SORT NODUPKEY BY ACCTNO ICNO CUSTNAME
@@ -487,16 +602,6 @@ class _PageWriter:
                 fh.write(ln.ljust(LRECL if ln != "\f" else 1) + "\n")
 
 
-# def _summary_header(title2: str) -> list[str]:
-#     return [
-#         "PUBLIC BANK BERHAD      PROGRAM-ID: EIBDTP50",
-#         title2 + f" {RDATE}",
-#         "-" * LRECL,
-#         f"{'Obs':<6}{'DEPOSITOR':<30}{'TOTAL BALANCE':>18}{'FD BALANCE':>18}{'CA BALANCE':>18}{'SA BALANCE':>18}",
-#         "-" * LRECL,
-#     ]
-
-
 def _summary_header(title2: str) -> list[str]:
     return [
         "PUBLIC BANK BERHAD      PROGRAM-ID: EIBDTP50",
@@ -505,19 +610,6 @@ def _summary_header(title2: str) -> list[str]:
         "Obs   DEPOSITOR                                     TOTAL BALANCE        FD BALANCE        CA BALANCE        SA BALANCE",
         "-" * 133,
     ]
-
-
-# def _detail_header(title2: str) -> list[str]:
-#     return [
-#         "PUBLIC BANK BERHAD      PROGRAM-ID: EIBDTP50",
-#         title2 + f" {RDATE}",
-#         "-" * LRECL,
-#         # Line 1: labels for BRANCH, OLD, CURRENT above their columns
-#         f"{'Obs':<6}{'BRANCH':<6}{'':<12}{'':<8}{'DEPOSITOR':<30}{'':<12}{'':<14}{'OLD':<14}{'CURRENT':<18}{'':<8}",
-#         # Line 2: detailed column names
-#         f"{'':<6}{'CODE':<6}{'MNI NO':>12}{'CUSTCD':>8}{'':<30}{'CIS NO':>12}{'NEW IC':>14}{'IC':>14}{'BALANCE':>18}{'PRODUCT':>8}",
-#         "-" * LRECL,
-#     ]
 
 
 def _detail_header(title2: str) -> list[str]:
@@ -551,7 +643,7 @@ def _subs_header(title3: str) -> list[str]:
 # ============================================================================
 def _run_prnrec(fdind_df, caind_df, saind_df, title2_summary, title2_detail, output_path: Path):
 
-    # Column start positions (0‑based)
+    # Column start positions (0 - based)
     COL_OBS    = 0
     COL_BRANCH = 6
     COL_ACCTNO = 12
@@ -565,14 +657,6 @@ def _run_prnrec(fdind_df, caind_df, saind_df, title2_summary, title2_detail, out
     grand_total = 0.0
 
     print(f"\n  Generating {output_path.name} ...")
-
-    # print("\n=== Schemas before concat ===")
-    # print("fdind_df:")
-    # print(fdind_df.schema)
-    # print("caind_df:")
-    # print(caind_df.schema)
-    # print("saind_df:")
-    # print(saind_df.schema)
 
     # ---- Use Pandas to concat ----
     fdind_pd = fdind_df.to_pandas()
@@ -881,5 +965,58 @@ print(f"Top-100 Individual rows: {len(data3_ind):,}")
 print(f"Top-100 Corporate rows : {len(data3_org):,}")
 print(f"Subsidiary detail rows : {len(subs_all_final):,}")
 
+# ============================================================================
+# SFTP REPORTS TO DATA REPORT REPOSITORY SYSTEM (DRR)
+# //*----------------------------------------------
+# //* FTP REPORTS TO DATAWAREHOUSE SERVER   (disabled in source JCL - kept commented)
+# //*----------------------------------------------
+# //*RUNSFTP  EXEC COZBATCH
+# //*cd TEXTFILE
+# //*cd FIN
+# //*PUT //SAP.PBB.TOP50I.DAILY(+1)  INDVTP50@%ODD.%OMM.%OYY..TXT
+# //*PUT //SAP.PBB.TOP50C.DAILY(+1)  CORPTP50@%ODD.%OMM.%OYY..TXT
+# //*PUT //SAP.PBB.TOP50S.DAILY(+1)  SUBSTP50@%ODD.%OMM.%OYY..TXT
+# //*cd ..
+# //*cd RISKMGT
+# //*PUT //SAP.PBB.TOP50S.DAILY(+1)  SUBSTP50@%ODD.%OMM.%OYY..TXT
+# //*cd ..
+# //*cd CPSD
+# //*PUT //SAP.PBB.TOP50C.DAILY(+1)  CORPTP50@%ODD.%OMM.%OYY..TXT
+# //*----------------------------------------------
+# //* FTP HOST DATASETS TO DATA REPORT REPOSITORY SYSTEM (DRR)   (active step)
+# //*----------------------------------------------
+# ============================================================================
+def sftp_upload_to_drr(uploads: list) -> None:
+    """Equivalent of the JCL RUNSFTP step: cd <folder> / PUT <report> for each entry."""
+    sftp_id, sftp_pw, host_ip, _host_key = get_sftp_info(DRR_HOST_DESC)
+
+    ssh = paramiko.SSHClient()
+    # HOST_KEY pinning is not applied (stored format unconfirmed); AutoAddPolicy used.
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    print(f"  Connecting to DRR host {host_ip} as {sftp_id} ...")
+    ssh.connect(hostname=host_ip, username=sftp_id, password=sftp_pw)
+    sftp = ssh.open_sftp()
+    try:
+        for remote_dir, local_path in uploads:
+            try:
+                sftp.chdir(remote_dir)
+            except IOError:
+                sys.exit(f"Aborting: Remote DRR folder '{remote_dir}' not found")
+            print(f"  SFTP upload: {local_path.name} -> {remote_dir}/{local_path.name}")
+            sftp.put(str(local_path), local_path.name)
+    finally:
+        sftp.close()
+        ssh.close()
+    print("  DRR upload complete.")
+
+
+print("\nUploading reports to DRR via SFTP...")
+sftp_upload_to_drr(DRR_UPLOADS)
+
+# ============================================================================
+# DROP TEMPORARY PARQUET (all inputs are done being used)
+# ============================================================================
+TMP_DIR_OBJ.cleanup()
 gc.collect()
 print("\nEIBDTP50 complete.")
