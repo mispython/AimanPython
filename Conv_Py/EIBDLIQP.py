@@ -234,7 +234,9 @@ SAVING_CACHE_FULL  = CACHE_DIR / "saving_full.parquet"
 CURRENT_CACHE_FULL = CACHE_DIR / "current_full.parquet"
 FD_CERT_CACHE      = CACHE_DIR / "fd_cert_full.parquet"
 FD_ACCT_CACHE      = CACHE_DIR / "fd_acct_full.parquet"
-CISDP_CACHE        = CACHE_DIR / "cisdp_deposit.parquet"
+CISDP_SA_CACHE     = CACHE_DIR / "cisdp_sa.parquet"        # raw cache: cisr1sa
+CISDP_FD_CACHE     = CACHE_DIR / "cisdp_fd.parquet"        # raw cache: cisr1fd
+CISDP_CACHE        = CACHE_DIR / "cisdp_deposit.parquet"   # combined SA + FD (passed to DALWPBBD)
 FORATE_CACHE       = CACHE_DIR / "foratebkp.parquet"
 
 # Entity-split caches (derived from the raw caches)
@@ -378,13 +380,52 @@ def _load_cached(sas_path: Path, cache_path: Path, tag: str) -> Path:
     return cache_path
 
 
+def _build_cisdp_combined(sa_cache: Path, fd_cache: Path, out_cache: Path, tag: str) -> Path:
+    """Combine the CIS savings (cisr1sa) and FD (cisr1fd) extracts into the
+    single CISDP (ACCTNO, CUSTNO) dataset that DALWPBBD expects.
+
+    One row per ACCTNO is kept (SA takes priority over FD) so the later
+    DALWPBBD left join (BY ACCTNO; IF A) can never duplicate FCY rows.
+    The cache folder is temporary, so the combined file is rebuilt every run.
+    """
+    print(f"  [{tag}] Combining {sa_cache.name} + {fd_cache.name} -> {out_cache.name} ...")
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(f"""
+            COPY (
+                SELECT ACCTNO, CUSTNO
+                FROM (
+                    SELECT CAST(ACCTNO AS BIGINT)  AS ACCTNO,
+                           CAST(CUSTNO AS VARCHAR) AS CUSTNO,
+                           1 AS SRC
+                    FROM read_parquet('{sa_cache.as_posix()}')
+                    UNION ALL
+                    SELECT CAST(ACCTNO AS BIGINT)  AS ACCTNO,
+                           CAST(CUSTNO AS VARCHAR) AS CUSTNO,
+                           2 AS SRC
+                    FROM read_parquet('{fd_cache.as_posix()}')
+                )
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY ACCTNO ORDER BY SRC) = 1
+            ) TO '{out_cache.as_posix()}' (FORMAT PARQUET)
+        """)
+        total = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{out_cache.as_posix()}')"
+        ).fetchone()[0]
+    finally:
+        con.close()
+    print(f"  [{tag}] Done - {total:,} combined rows.")
+    return out_cache
+
+
 print("\nStep 2: Caching input SAS datasets to Parquet...")
 _load_cached(INPUT_SAVING_FILE,  SAVING_CACHE_FULL,  "SAVING")
 _load_cached(INPUT_CURRENT_FILE, CURRENT_CACHE_FULL, "CURRENT")
 _load_cached(INPUT_FD_CERT_FILE, FD_CERT_CACHE,      "FD-CERT")
 _load_cached(INPUT_FD_ACCT_FILE, FD_ACCT_CACHE,      "FD-ACCT")
-_load_cached(INPUT_CISDP_FILE,   CISDP_CACHE,        "CISDP")
 _load_cached(INPUT_FORATE_FILE,  FORATE_CACHE,       "FORATE")
+_load_cached(INPUT_CISDP_SA_FILE, CISDP_SA_CACHE,    "CISDP-SA")
+_load_cached(INPUT_CISDP_FD_FILE, CISDP_FD_CACHE,    "CISDP-FD")
+_build_cisdp_combined(CISDP_SA_CACHE, CISDP_FD_CACHE, CISDP_CACHE, "CISDP")
 
 # ============================================================================
 # STEP 2b: Split raw caches into PBB / PIBB entity-specific parquets
