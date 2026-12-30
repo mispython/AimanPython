@@ -110,7 +110,7 @@ def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
 
 ======================== EIBDOFCY
 
-    def _read_sas_via_parquet(sas_path: Path, required: set[str], tag: str) -> pl.DataFrame:
+def _read_sas_via_parquet(sas_path: Path, required: set[str], tag: str) -> pl.DataFrame:
     """.sas7bdat -> temporary Parquet (required columns only) -> DuckDB -> Polars."""
     with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
         tmp_parquet = Path(tmp) / f"{tag}.parquet"
