@@ -6,17 +6,22 @@ Purpose : Outstanding FCY Loan, CA and FD (Indiv and Non-Indiv) - FCY
 
 import polars as pl
 import pandas as pd                 # required for pd.read_sas()
+import pyreadstat
 
 from pathlib import Path
 from datetime import date
 
 import tempfile
+import re
 import gc
 import sys
 import paramiko
 import duckdb
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from pandas.io.sas.sas_constants import sas_date_formats, sas_datetime_formats
 
 # =============================================================================
 # REPORT DATE (batch control file, SOURCE_SYSTEM_CD = 'DP')
@@ -43,7 +48,6 @@ RDATE    = REPTDATE.strftime("%d/%m/%Y")    # DDMMYY10.
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
-CHUNK_ROWS = 500_000
 TEMP_DIR   = None   # None = system temp; set a path if the default temp area is too small
 
 # # Testing Path
@@ -91,16 +95,6 @@ REQUIRED_LN_COLUMNS   = {"CUSTCODE", "CURCODE", "CURBAL", "ENTITY_CD"}
 #     return cache_path.exists() and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
 
 
-def _sas_type_to_arrow(dtype) -> pa.DataType:
-    if dtype == "object":
-        return pa.string()
-    if pd.api.types.is_integer_dtype(dtype):
-        return pa.int64()
-    if pd.api.types.is_float_dtype(dtype):
-        return pa.float64()
-    return pa.from_numpy_dtype(dtype)
-
-
 # def _sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
 #     print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
 #     tmp_path = cache_path.with_suffix(".parquet.tmp")   # written aside, swapped in when complete
@@ -136,13 +130,6 @@ def _sas_type_to_arrow(dtype) -> pa.DataType:
 #     return cache_path
 
 
-def _require_columns(names: list[str], required: set[str], source: Path) -> None:
-    """Fail early with a clear message if the cached file lacks needed columns."""
-    missing = sorted(required.difference(names))
-    if missing:
-        raise ValueError(f"{source} is missing required column(s): {', '.join(missing)}")
-
-
 # def _read_pq(cache_path: Path, required: set[str], source: Path) -> pl.DataFrame:
 #     """Validate columns, then read only the required columns from the Parquet cache via DuckDB."""
 #     _require_columns(pq.read_schema(cache_path).names, required, source)
@@ -156,53 +143,115 @@ def _require_columns(names: list[str], required: set[str], source: Path) -> None
 #         con.close()
 
 
-def _read_sas_via_parquet(sas_path: Path, required: set[str], tag: str) -> pl.DataFrame:
+# ============================================================================
+# FAST .sas7bdat -> PARQUET (pyreadstat, column pruning)
+# ============================================================================
+PRUNED_CHUNK_ROWS = 2_000_000      # when only selected columns are read
+FULL_CHUNK_ROWS   = 500_000        # when all columns are read (memory limit)
+SAS_EPOCH_OFFSET  = 315_619_200    # seconds between 1960-01-01 and 1970-01-01
+
+
+def _arrow_type(sas_format, readstat_type: str) -> pa.DataType:
+    """Arrow type for one SAS column, following pd.read_sas date handling."""
+    if readstat_type == "string":
+        return pa.string()
+    name = re.sub(r"\d*\.?\d*$", "", str(sas_format).upper())
+    if name in sas_date_formats:
+        return pa.timestamp("s")
+    if name in sas_datetime_formats:
+        return pa.timestamp("us")
+    return pa.float64()
+
+
+def _to_arrow(series, dtype: pa.DataType):
+    """Convert one pyreadstat column; blank text and SAS missing become null."""
+    if pa.types.is_string(dtype):
+        arr = pa.array(series, type=dtype, from_pandas=True)
+        return pc.if_else(pc.equal(arr, ""), pa.scalar(None, dtype), arr)
+
+    values = series.to_numpy(dtype="float64", na_value=np.nan)
+    if pa.types.is_float64(dtype):
+        return pa.array(values, type=dtype, from_pandas=True)
+
+    mask = np.isnan(values)
+    filled = np.where(mask, 0.0, values)
+    if dtype.unit == "s":      # SAS date (days)
+        ints = filled.astype("int64") * 86_400 - SAS_EPOCH_OFFSET
+    else:                      # SAS datetime (seconds)
+        ints = np.round((filled - SAS_EPOCH_OFFSET) * 1_000_000).astype("int64")
+    return pa.array(ints, type=dtype, mask=mask)
+
+
+def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
+                   required=None, optional=()) -> None:
     """
-    .sas7bdat -> temporary Parquet (required columns only, chunked) -> DuckDB -> Polars.
-    The temporary Parquet is deleted as soon as the data is in memory.
+    Stream a .sas7bdat into Parquet.
+    required=None reads all columns. Otherwise only 'required' plus any
+    'optional' columns that exist are read (output names in upper case).
     """
     if not sas_path.exists():
-        raise FileNotFoundError(f"Missing required input file: {sas_path}")
+        raise FileNotFoundError(f"[{tag}] Input file not found: {sas_path}")
 
-    cols = sorted(required)
-    with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
-        tmp_parquet = Path(tmp) / f"{tag}.parquet"
-        print(f"  [{tag}] Converting {sas_path.name} -> temporary Parquet ...")
+    _, meta = pyreadstat.read_sas7bdat(
+        str(sas_path), metadataonly=True, encoding="latin1"
+    )
+    actual = {c.upper(): c for c in meta.column_names}
 
-        writer, schema, total = None, None, 0
-        try:
-            for chunk in pd.read_sas(sas_path, format="sas7bdat",
-                                     encoding="latin1", chunksize=CHUNK_ROWS):
-                chunk.columns = [str(c).upper().strip() for c in chunk.columns]
-                if writer is None:
-                    _require_columns(list(chunk.columns), required, sas_path)
-                chunk = chunk[cols]                      # keep only what is needed
-                if writer is None:
-                    schema = pa.schema([pa.field(c, _sas_type_to_arrow(t))
-                                        for c, t in chunk.dtypes.items()])
-                    writer = pq.ParquetWriter(tmp_parquet, schema, compression="snappy")
-                writer.write_table(pa.Table.from_pandas(chunk, schema=schema, preserve_index=False))
-                total += len(chunk)
-                del chunk
-                gc.collect()
-        finally:
-            if writer is not None:
-                writer.close()
+    if required is None:
+        wanted = names = list(meta.column_names)
+        chunk_rows = FULL_CHUNK_ROWS
+    else:
+        missing = [c for c in required if c not in actual]
+        if missing:
+            raise KeyError(f"[{tag}] {sas_path.name} is missing columns: {missing}")
+        names = [c for c in [*required, *optional] if c in actual]
+        wanted = [actual[c] for c in names]
+        chunk_rows = PRUNED_CHUNK_ROWS
 
-        if writer is None:
-            raise ValueError(f"{sas_path} contains no rows")
+    schema = pa.schema([
+        (name, _arrow_type(meta.original_variable_types.get(col),
+                           meta.readstat_variable_types[col]))
+        for name, col in zip(names, wanted)
+    ])
 
-        con = duckdb.connect(database=":memory:")
-        try:
-            quoted = ", ".join(f'"{c}"' for c in cols)
-            df = con.execute(
-                f"SELECT {quoted} FROM read_parquet('{tmp_parquet.as_posix()}')"
-            ).pl()
-        finally:
-            con.close()
-        print(f"  [{tag}] Done - {total:,} rows read.")
-    # temp folder and Parquet file are removed here
-    return df
+    print(f"  [{tag}] Converting {sas_path.name} "
+          f"({len(wanted)} of {len(meta.column_names)} columns) ...")
+    total = 0
+    with pq.ParquetWriter(parquet_path, schema, compression="snappy") as writer:
+        for chunk, _meta in pyreadstat.read_file_in_chunks(
+            pyreadstat.read_sas7bdat,
+            str(sas_path),
+            chunksize=chunk_rows,
+            usecols=wanted,
+            encoding="latin1",
+            disable_datetime_conversion=True,
+        ):
+            arrays = [_to_arrow(chunk[col], field.type)
+                      for col, field in zip(wanted, schema)]
+            writer.write_table(pa.Table.from_arrays(arrays, schema=schema))
+            total += len(chunk)
+            del chunk, arrays
+            gc.collect()
+
+    if total == 0:
+        raise ValueError(f"[{tag}] No rows read from {sas_path}")
+    print(f"  [{tag}] Done - {total:,} rows.")
+
+
+def _read_sas_via_parquet(sas_path: Path, required: set[str], tag: str) -> pl.DataFrame:
+""".sas7bdat -> temporary Parquet (required columns only) -> DuckDB -> Polars."""
+with tempfile.TemporaryDirectory(dir=TEMP_DIR) as tmp:
+    tmp_parquet = Path(tmp) / f"{tag}.parquet"
+    sas_to_parquet(sas_path, tmp_parquet, tag, sorted(required))
+
+    con = duckdb.connect(database=":memory:")
+    try:
+        df = con.execute(
+            f"SELECT * FROM read_parquet('{tmp_parquet.as_posix()}')"
+        ).pl()
+    finally:
+        con.close()
+return df
 
 
 # # =============================================================================
