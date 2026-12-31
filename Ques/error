@@ -1,12 +1,282 @@
-****************************************************
-* Job:      EIBDMELW                               *
-* Location: /sas/pythonITD/mis/Job                 *
-*                                                  *
-* Modified: Monday, December 28, 2026, 11:01:51 PM *
-****************************************************
-Program start : 2026/12/30 08:01:51
+*******************************************************
+* Job:      EIBDLIQP                                  *
+* Location: /sas/pythonITD/mis/Job                    *
+*                                                     *
+* Modified: Wednesday, December 30, 2026, 08:05:58 PM *
+*******************************************************
+Program start : 2026/12/31 08:45:56
 
-SyntaxError: Non-UTF-8 code starting with '\x97' in file /sas/pythonITD/mis/Job/EIBDMELW.py on line 56, but no encoding declared; see https://python.org/dev/peps/pep-0263/ for details
+1	"""
+2	import gc
+3	import re
+4	import sys
+5	import tempfile
+6	import pyreadstat
+7	from pathlib import Path
+8	from datetime import date
+9	import time
+10	import duckdb
+11	import pandas as pd
+12	import polars as pl
+13	import paramiko
+14	import numpy as np
+15	import pyarrow as pa
+16	import saspy
+17	import pyarrow.compute as pc
+18	import pyarrow.parquet as pq
+19	from pandas.io.sas.sas_constants import sas_date_formats, sas_datetime_formats
+20	from DALWPBBD import build_savg_curn_dept
+21	from EIBDRLFM import run_eibdrlfm
+22	CTL_BATCH_DTTM    = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+23	BATCH_SOURCE      = "DP"          # SOURCE_SYSTEM_CD used for the report date
+24	SFTP_CONTROL_FILE = Path("/sasdata/dwh/control/ctl_dwh_sftp_info.sas7bdat")
+25	DRR_HOST_DESC       = "Data Report Repository (DRR)"
+26	DRR_REMOTE_DIR_PBB  = "FD-BNM REPORTING/PBB/BNM RPTG/BNM RPTG_SUB"
+27	DRR_REMOTE_DIR_PIBB = "FD-BNM REPORTING/PIBB/BNM RPTG/BNM RPTG_SUB"
+28	def get_batch_date(source_system_cd: str) -> date:
+29	def get_sftp_info(host_desc: str):
+30	def sftp_upload_to_drr(uploads: list) -> None:
+31	print("Step 1: Deriving report date from DP batch date...")
+Step 1: Deriving report date from DP batch date...
+32	REPTDATE = get_batch_date(BATCH_SOURCE)
+33	    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+34	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+35	    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+36	    if hit.empty:
+37	    return pd.Timestamp(hit.iloc[0]).date()
+38	_day = REPTDATE.day
+39	NOWK = "1" if _day == 8 else "2" if _day == 15 else "3" if _day == 22 else "4"
+40	REPTYEAR = REPTDATE.strftime("%Y")
+41	REPTYY   = REPTDATE.strftime("%y")
+42	REPTMON  = REPTDATE.strftime("%m")
+43	REPTDAY  = REPTDATE.strftime("%d")
+44	RDATE    = REPTDATE.strftime("%d/%m/%y")
+45	RPYR, RPMTH, RPDAY = REPTDATE.year, REPTDATE.month, REPTDATE.day
+46	RD_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+47	if RPYR % 4 == 0:
+48	print(f"  REPTDATE: {REPTDATE}")
+  REPTDATE: 2026-12-30
+49	print(f"  RDATE   : {RDATE}")
+  RDATE   : 30/12/26
+50	print(f"  REPTMON/DAY/YEAR : {REPTMON}/{REPTDAY}/{REPTYEAR}   NOWK: {NOWK}")
+  REPTMON/DAY/YEAR : 12/30/2026   NOWK: 4
+51	BASE_DIR            = Path("/sas/deposit/dwh")
+52	INPUT_SAVING_FILE   = BASE_DIR / "integration" / f"intg_dp_acct_saving_d{REPTDAY}.sas7bdat"
+53	INPUT_CURRENT_FILE  = BASE_DIR / "integration" / f"intg_dp_acct_current_d{REPTDAY}.sas7bdat"
+54	INPUT_FD_CERT_FILE  = BASE_DIR / "enrichment"  / f"enrh_dp_fd_cert_d{REPTDAY}.sas7bdat"
+55	INPUT_FD_ACCT_FILE  = BASE_DIR / "integration" / f"intg_dp_acct_fd_d{REPTDAY}.sas7bdat"
+56	INPUT_CISDP_SA_FILE = Path("/dwh/rsd_cis") / f"cisr1sa{REPTYY}{REPTMON}{REPTDAY}.sas7bdat"
+57	INPUT_CISDP_FD_FILE = Path("/dwh/rsd_cis") / f"cisr1fd{REPTYY}{REPTMON}{REPTDAY}.sas7bdat"
+58	INPUT_FORATE_FILE   = Path("/exdwh/host/forate") / "foratebkp.sas7bdat"
+59	TEMP_DIR = None   # None = system temp; set a path if the default temp area is too small
+60	_TMP = tempfile.TemporaryDirectory(dir=TEMP_DIR, prefix="EIBDLIQP_")
+61	CACHE_DIR = Path(_TMP.name)
+62	SAVING_CACHE_FULL  = CACHE_DIR / "saving_full.parquet"
+63	CURRENT_CACHE_FULL = CACHE_DIR / "current_full.parquet"
+64	FD_CERT_CACHE      = CACHE_DIR / "fd_cert_full.parquet"
+65	FD_ACCT_CACHE      = CACHE_DIR / "fd_acct_full.parquet"
+66	CISDP_SA_CACHE     = CACHE_DIR / "cisdp_sa.parquet"        # raw cache: cisr1sa
+67	CISDP_FD_CACHE     = CACHE_DIR / "cisdp_fd.parquet"        # raw cache: cisr1fd
+68	CISDP_CACHE        = CACHE_DIR / "cisdp_deposit.parquet"   # combined SA + FD (passed to DALWPBBD)
+69	FORATE_CACHE       = CACHE_DIR / "foratebkp.parquet"
+70	SAVING_PBB_CACHE   = CACHE_DIR / "saving_pbb.parquet"
+71	SAVING_PIBB_CACHE  = CACHE_DIR / "saving_pibb.parquet"
+72	CURRENT_PBB_CACHE  = CACHE_DIR / "current_pbb.parquet"
+73	CURRENT_PIBB_CACHE = CACHE_DIR / "current_pibb.parquet"
+74	FD_PBB_CACHE       = CACHE_DIR / "fd_pbb.parquet"
+75	FD_PIBB_CACHE      = CACHE_DIR / "fd_pibb.parquet"
+76	BASE_OUTPUT_DIR = Path("/host_pq/mis")
+77	OUTPUT_DIR      = BASE_OUTPUT_DIR / "output" / "report" / "EIBDLIQP"
+78	LCR_OUTPUT_DIR  = Path("/exdwh/host/lcr") / "d_sasdata"           # SAP.PBB.LCR.SASDATA.DAILY(+1)
+79	NLF_OUTPUT_DIR  = Path("/exdwh/host") / "d_nlf"                   # SAP.PBB.NLF.DAILY
+80	FISS_FILE       = OUTPUT_DIR / f"PBB_FISS_TEXT_DAILY_{REPTDAY}.txt"   # SAP.PBB.FISS.TEXT.DAILY
+81	NSRS_FILE       = OUTPUT_DIR / f"PBB_NSRS_TEXT_DAILY_{REPTDAY}.txt"   # SAP.PBB.NSRS.TEXT.DAILY
+82	for d in (BASE_OUTPUT_DIR, OUTPUT_DIR, LCR_OUTPUT_DIR, NLF_OUTPUT_DIR):
+83	    d.mkdir(parents=True, exist_ok=True)
+84	SASPY_CFGNAME = None
+85	BASE_OUTPUT_DIR     = Path("/host_pq/mis")
+86	OUTPUT_DIR_PIBB     = BASE_OUTPUT_DIR / "output" / "report" / "EIIDLIQP"
+87	LCR_OUTPUT_DIR_PIBB  = Path("/exdwh/host/lcr") / "d_sasdata" / "pibb"       # SAP.PIBB.LCR.SASDATA.DAILY(+1)
+88	NLF_OUTPUT_DIR_PIBB  = Path("/exdwh/host") / "d_nlf" / "pibb"               # SAP.PIBB.NLF.DAILY
+89	FISS_FILE_PIBB      = OUTPUT_DIR / f"PIBB_FISS_TEXT_DAILY_{REPTDAY}.txt"    # SAP.PBB.FISS.TEXT.DAILY
+90	NSRS_FILE_PIBB      = OUTPUT_DIR / f"PIBB_NSRS_TEXT_DAILY_{REPTDAY}.txt"    # SAP.PBB.NSRS.TEXT.DAILY
+91	for d in (BASE_OUTPUT_DIR, OUTPUT_DIR_PIBB, LCR_OUTPUT_DIR_PIBB, NLF_OUTPUT_DIR_PIBB):
+92	    d.mkdir(parents=True, exist_ok=True)
+93	def _persist_sas_datasets(frames: dict, out_dir: Path, libref: str) -> None:
+94	PRUNED_CHUNK_ROWS = 2_000_000      # when only selected columns are read
+95	FULL_CHUNK_ROWS   = 500_000        # when all columns are read (memory limit)
+96	SAS_EPOCH_OFFSET  = 315_619_200    # seconds between 1960-01-01 and 1970-01-01
+97	def _arrow_type(sas_format, readstat_type: str) -> pa.DataType:
+98	def _to_arrow(series, dtype: pa.DataType):
+99	def sas_to_parquet(sas_path: Path, parquet_path: Path, tag: str,
+100	                   required=None, optional=()) -> None:
+101	def _load_cached(sas_path: Path, cache_path: Path, tag: str, required=None) -> Path:
+102	def _build_cisdp_combined(sa_cache: Path, fd_cache: Path, out_cache: Path, tag: str) -> Path:
+103	print("\nStep 2: Caching input SAS datasets to Parquet...")
 
-Total time elapsed : 00:00:00
-Program end : 2026/12/30 08:01:51
+Step 2: Caching input SAS datasets to Parquet...
+104	_load_cached(INPUT_SAVING_FILE,   SAVING_CACHE_FULL,  "SAVING")
+105	    sas_to_parquet(sas_path, cache_path, tag, required)
+106	    if not sas_path.exists():
+107	    _, meta = pyreadstat.read_sas7bdat(
+108	        str(sas_path), metadataonly=True, encoding="latin1"
+109	    actual = {c.upper(): c for c in meta.column_names}
+110	    if required is None:
+111	        wanted = names = list(meta.column_names)
+112	        chunk_rows = FULL_CHUNK_ROWS
+113	    schema = pa.schema([
+114	        for name, col in zip(names, wanted)
+115	        (name, _arrow_type(meta.original_variable_types.get(col),
+116	                           meta.readstat_variable_types[col]))
+117	    if readstat_type == "string":
+118	    name = re.sub(r"\d*\.?\d*$", "", str(sas_format).upper())
+119	    if name in sas_date_formats:
+120	    if name in sas_datetime_formats:
+121	    return pa.float64()
+122	        return pa.string()
+123	    print(f"  [{tag}] Converting {sas_path.name} "
+124	          f"({len(wanted)} of {len(meta.column_names)} columns) ...")
+  [SAVING] Converting intg_dp_acct_saving_d30.sas7bdat (87 of 87 columns) ...
+125	    total = 0
+126	    with pq.ParquetWriter(parquet_path, schema, compression="snappy") as writer:
+127	        for chunk, _meta in pyreadstat.read_file_in_chunks(
+128	            pyreadstat.read_sas7bdat,
+129	            str(sas_path),
+130	            chunksize=chunk_rows,
+131	            usecols=wanted,
+132	            encoding="latin1",
+133	            disable_datetime_conversion=True,
+134	            arrays = [_to_arrow(chunk[col], field.type)
+135	                      for col, field in zip(wanted, schema)]
+136	    if pa.types.is_string(dtype):
+137	    values = series.to_numpy(dtype="float64", na_value=np.nan)
+138	    if pa.types.is_float64(dtype):
+139	        return pa.array(values, type=dtype, from_pandas=True)
+140	        arr = pa.array(series, type=dtype, from_pandas=True)
+141	        return pc.if_else(pc.equal(arr, ""), pa.scalar(None, dtype), arr)
+142	            writer.write_table(pa.Table.from_arrays(arrays, schema=schema))
+143	            total += len(chunk)
+144	            del chunk, arrays
+145	            gc.collect()
+146	    if total == 0:
+147	    print(f"  [{tag}] Done - {total:,} rows.")
+  [SAVING] Done - 6,682,311 rows.
+148	    return cache_path
+149	_load_cached(INPUT_CURRENT_FILE,  CURRENT_CACHE_FULL, "CURRENT")
+  [CURRENT] Converting intg_dp_acct_current_d30.sas7bdat (149 of 149 columns) ...
+  [CURRENT] Done - 1,118,503 rows.
+150	_load_cached(INPUT_FD_CERT_FILE,  FD_CERT_CACHE,      "FD-CERT")
+151	        return pa.timestamp("us")
+  [FD-CERT] Converting enrh_dp_fd_cert_d30.sas7bdat (45 of 45 columns) ...
+152	    mask = np.isnan(values)
+153	    filled = np.where(mask, 0.0, values)
+154	    if dtype.unit == "s":      # SAS date (days)
+155	        ints = np.round((filled - SAS_EPOCH_OFFSET) * 1_000_000).astype("int64")
+156	    return pa.array(ints, type=dtype, mask=mask)
+  [FD-CERT] Done - 3,164,537 rows.
+157	_load_cached(INPUT_FD_ACCT_FILE,  FD_ACCT_CACHE,      "FD-ACCT",
+158	             ["ACCTNO", "NAME", "ENTITY_CD"])
+159	        missing = [c for c in required if c not in actual]
+160	        if missing:
+161	        names = [c for c in [*required, *optional] if c in actual]
+162	        wanted = [actual[c] for c in names]
+163	        chunk_rows = PRUNED_CHUNK_ROWS
+  [FD-ACCT] Converting intg_dp_acct_fd_d30.sas7bdat (3 of 73 columns) ...
+  [FD-ACCT] Done - 1,880,241 rows.
+164	_load_cached(INPUT_FORATE_FILE,   FORATE_CACHE,       "FORATE",
+165	             ["CURCODE", "SPOTRATE", "REPTDATE"])
+  [FORATE] Converting foratebkp.sas7bdat (3 of 3 columns) ...
+  [FORATE] Done - 280,315 rows.
+166	_load_cached(INPUT_CISDP_SA_FILE, CISDP_SA_CACHE,     "CISDP-SA",
+167	             ["ACCTNO", "CUSTNO"])
+  [CISDP-SA] Converting cisr1sa261230.sas7bdat (2 of 101 columns) ...
+  [CISDP-SA] Done - 8,166,332 rows.
+168	_load_cached(INPUT_CISDP_FD_FILE, CISDP_FD_CACHE,     "CISDP-FD",
+169	             ["ACCTNO", "CUSTNO"])
+  [CISDP-FD] Converting cisr1fd261230.sas7bdat (2 of 102 columns) ...
+  [CISDP-FD] Done - 2,692,550 rows.
+170	print("\nStep 2b: Splitting caches by ENTITY_CD (PBB vs PIBB)...")
+
+Step 2b: Splitting caches by ENTITY_CD (PBB vs PIBB)...
+171	ENTITY_COL   = "ENTITY_CD"
+172	PIBB_VALUE   = "PIBB"
+173	def _split_is_fresh(src: Path, *outputs: Path) -> bool:
+174	def _split_by_entity(src_cache: Path, out_pbb: Path, out_pibb: Path, tag: str):
+175	_split_by_entity(SAVING_CACHE_FULL,  SAVING_PBB_CACHE,  SAVING_PIBB_CACHE,  "SAVING")
+176	    if _split_is_fresh(src_cache, out_pbb, out_pibb):
+177	    if not all(p.exists() for p in outputs):
+178	        return False
+179	    con = duckdb.connect(database=":memory:")
+180	    con.execute(f"""
+181	            SELECT * FROM read_parquet('{src_cache.as_posix()}')
+182	            WHERE {ENTITY_COL} IS NULL
+183	               OR TRIM(UPPER(CAST({ENTITY_COL} AS VARCHAR))) <> '{PIBB_VALUE}'
+184	        ) TO '{out_pbb.as_posix()}' (FORMAT PARQUET)
+185	    con.execute(f"""
+186	            SELECT * FROM read_parquet('{src_cache.as_posix()}')
+187	            WHERE TRIM(UPPER(CAST({ENTITY_COL} AS VARCHAR))) = '{PIBB_VALUE}'
+188	        ) TO '{out_pibb.as_posix()}' (FORMAT PARQUET)
+189	    n_pbb  = con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_pbb.as_posix()}')").fetchone()[0]
+190	    n_pibb = con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_pibb.as_posix()}')").fetchone()[0]
+191	    con.close()
+192	    print(f"  [{tag}] PBB rows: {n_pbb:,}   PIBB rows: {n_pibb:,}")
+  [SAVING] PBB rows: 4,380,762   PIBB rows: 2,301,549
+193	_split_by_entity(CURRENT_CACHE_FULL, CURRENT_PBB_CACHE, CURRENT_PIBB_CACHE, "CURRENT")
+  [CURRENT] PBB rows: 956,959   PIBB rows: 161,544
+194	def _split_fd_by_entity(cert_cache: Path, acct_cache: Path,
+195	                        out_pbb: Path, out_pibb: Path):
+196	_split_fd_by_entity(FD_CERT_CACHE, FD_ACCT_CACHE, FD_PBB_CACHE, FD_PIBB_CACHE)
+197	    if _split_is_fresh(cert_cache, out_pbb, out_pibb) and \
+198	    con = duckdb.connect(database=":memory:")
+199	        (f"({ENTITY_COL} IS NULL OR "
+200	         f"TRIM(UPPER(CAST({ENTITY_COL} AS VARCHAR))) <> '{PIBB_VALUE}')", 'D', out_pbb),
+201	        (f"(TRIM(UPPER(CAST({ENTITY_COL} AS VARCHAR))) = '{PIBB_VALUE}')",   'I', out_pibb),
+202	    for filter_sql, amtind_value, out_path in [
+203	        con.execute(f"""
+204	                       CAST('{amtind_value}' AS VARCHAR) AS AMTIND
+205	                FROM read_parquet('{cert_cache.as_posix()}') c
+206	                    FROM read_parquet('{acct_cache.as_posix()}')
+207	                    WHERE {filter_sql}
+208	            ) TO '{out_path.as_posix()}' (FORMAT PARQUET)
+209	    n_pbb  = con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_pbb.as_posix()}')").fetchone()[0]
+210	    n_pibb = con.execute(f"SELECT COUNT(*) FROM read_parquet('{out_pibb.as_posix()}')").fetchone()[0]
+211	    con.close()
+212	    print(f"  [FD] PBB rows: {n_pbb:,}   PIBB rows: {n_pibb:,}")
+  [FD] PBB rows: 2,729,091   PIBB rows: 434,467
+213	print("\nStep 3: Building $FORATE lookup...")
+
+Step 3: Building $FORATE lookup...
+214	con = duckdb.connect(database=":memory:")
+215	_forate_df = con.execute(f"""
+216	        FROM read_parquet('{FORATE_CACHE.as_posix()}')
+217	              <= DATE '{REPTDATE.isoformat()}'
+218	con.close()
+219	FORATE_MAP = dict(zip(_forate_df["CURCODE"].to_list(), _forate_df["SPOTRATE"].to_list()))
+220	del _forate_df
+221	print(f"  Currencies in $FORATE: {len(FORATE_MAP)}")
+  Currencies in $FORATE: 43
+222	print("\nStep 4: Running DALWPBBD (BNM_SAVG / BNM_CURN / BNM_DEPT)...")
+
+Step 4: Running DALWPBBD (BNM_SAVG / BNM_CURN / BNM_DEPT)...
+223	BNM_SAVG, BNM_CURN, BNM_DEPT = build_savg_curn_dept(
+224	    saving_cache=SAVING_PBB_CACHE,
+225	    current_cache=CURRENT_PBB_CACHE,
+226	    cisdp_cache=CISDP_CACHE,
+
+Step 2: Building BNM_SAVG...
+  BNM_SAVG rows: 4,297,551
+
+Step 3: Building BNM_CURN / BNM_FCY...
+  Joining FCY with CISDP and appending onto CURN...
+Traceback (most recent call last):
+  File "/sas/pythonITD/mis/Job/EIBDLIQP.py", line 617, in <module>
+    BNM_SAVG, BNM_CURN, BNM_DEPT = build_savg_curn_dept(
+  File "/sas/pythonITD/mis/Job/DALWPBBD.py", line 239, in build_savg_curn_dept
+    cisdp = con.execute(f"""
+_duckdb.IOException: IO Error: No files found that match the pattern "/tmp/EIBDLIQP_is6ncx95/cisdp_deposit.parquet"
+
+LINE 3:         FROM read_parquet('/tmp/EIBDLIQP_is6ncx95/cisdp_deposit.parquet...
+                     ^
+
+Total time elapsed : 00:13:18
+Program end : 2026/12/31 08:59:15
