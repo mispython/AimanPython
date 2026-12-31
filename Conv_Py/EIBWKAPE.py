@@ -113,7 +113,7 @@ RUN_SCHEDULE = {
     4:  {6},
     11: ALL_MONTHS,
     18: ALL_MONTHS,
-    25: {11},
+    22: {12},
 }
 
 # ============================================================================
@@ -127,6 +127,7 @@ INPUT_BNMK_TBL1_DIR = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_tbl1  (us
 INPUT_BNMK_DCI_DIR  = BASE_DIR / "kapiti/sasdata_dly"           # bnmk_dci   (used by PBBELQ) - By MAA
 INPUT_ELG_GOLD_DIR  = BASE_DIR / "gold/sasdata"                 # elg_gold   (used by PBBELQ)
 
+# BNM_ELW_PATH        = Path("/exdwh/host/bnm")
 BNM_ELW_PATH        = Path("/host_pq/mis/input/year")
 # INPUT_BNM_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"      # bnm_elw
 
@@ -159,6 +160,7 @@ for _d in (OUTPUT_DIR, OUTPUT_NSRS_DIR):
 # ============================================================================
 # SFTP CONFIGURATION (credentials come from ctl_dwh_sftp_info.sas7bdat)
 # ============================================================================
+SFTP_ENABLED    = True                                # <<< set True to re-enable SFTP dispatch
 SFTP_HOST_DESC  = "Data Report Repository (DRR)"      # HOST_DESC in the control file
 SFTP_REMOTE_DIR = "FD-BNM REPORTING/PBB/BNM RPTG"
 
@@ -282,7 +284,7 @@ print("Step 1: Deriving report date (REPTDAT1)...")
 # _reptdat1.reptdate = FIXED_DATE
 # -----------------------------------------------------------
 
-REPTDATE = get_batch_date(BATCH_SOURCE)
+REPTDATE = date(2026, 12, 23) - timedelta(days=1) #get_batch_date(BATCH_SOURCE)
 
 if not is_scheduled_run(REPTDATE):
     print(f"{PROGRAM_NAME}: report date {REPTDATE:%d/%m/%Y} is not a scheduled "
@@ -347,7 +349,8 @@ print(f"  RPDATE    : {RPDATE}")
 # Following EIIWKAPE.py's convention, INPUT_BNM_ELW_DIR is kept static
 # rather than re-derived per REPTYEAR (see module docstring).
 
-INPUT_BNM_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"      # bnm_elw
+# INPUT_BNM_ELW_DIR   = BNM_ELW_PATH   # bnm_elw
+INPUT_BNM_ELW_DIR   = BNM_ELW_PATH / f"{REPTYEAR}" / "pbb"   # bnm_elw
 
 # ============================================================================
 # STEP 3: OUTPUT FILE NAMES
@@ -721,7 +724,7 @@ rep4_raw = con.execute(f"""
 """).pl()
 con.close()
 
-# REP4 lacks NETAMT/COSTDED — add as null so it matches REP2's schema for
+# REP4 lacks NETAMT/COSTDED - add as null so it matches REP2's schema for
 # concatenation inside PBBELQ.prtel/prteli (SET REP2 REP4).
 rep4_filtered = rep4_raw.with_columns([
     pl.lit(None).cast(pl.Float64).alias("NETAMT"),
@@ -827,7 +830,7 @@ report1_lines = _render_pivot_table(
 )
 
 # ============================================================================
-# STEP 9: VARIANCE REPORT  (INPUT: BNM ELW only — no BNMS in this
+# STEP 9: VARIANCE REPORT  (INPUT: BNM ELW only - no BNMS in this
 # program's JCL; PROC SUMMARY REPOV / WALW, MERGE, TABULATE #2)
 # DATA WALW; SET BNM.ELW&REPTMON&WK;
 #   IF BNMCODE='3250001000000Y' THEN BNMCODE='3250000000000Y';
@@ -1007,9 +1010,13 @@ print(f"  NSRS copy written : {OUTPUT_NSRS_FILE}")
 # STEP 13: SFTP THE REPORT TO THE DATA REPORT REPOSITORY (DRR)
 # RUNSFTP step -- cd "FD-BNM REPORTING/PBB/BNM RPTG"; PUT EIBWKAPD -> remote name
 # ============================================================================
-print("\nStep 13: Transferring output via SFTP...")
+print("\nStep 13: SFTP dispatch...")
 
-sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
+if not SFTP_ENABLED:
+    print("  SFTP is DISABLED (SFTP_ENABLED = False). Skipping upload.")
+    print(f"  (Would have uploaded: {OUTPUT_FILE} -> {SFTP_REMOTE_DIR}/{SFTP_REMOTE_NAME})")
+else:
+    sftp_put(SFTP_HOST_DESC, SFTP_REMOTE_DIR, OUTPUT_FILE, SFTP_REMOTE_NAME)
 
 print(f"  Host        : {SFTP_HOST_DESC}")
 print(f"  Remote dir  : {SFTP_REMOTE_DIR}")
