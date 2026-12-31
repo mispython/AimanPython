@@ -1,3 +1,134 @@
-_load_cached(INPUT_CISDP_FD_FILE, CISDP_FD_CACHE,     "CISDP-FD",
-             ["ACCTNO", "CUSTNO"])
-_build_cisdp_combined(CISDP_SA_CACHE, CISDP_FD_CACHE, CISDP_CACHE, "CISDP")
+REPTDATE = get_batch_date(BATCH_SOURCE)
+
+REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  day of the report date
+
+
+
+
+REPTDATE = get_batch_date(BATCH_SOURCE)
+
+REPTDAY = f"{REPTDATE.day:02d}"            # Z2.  day of the report date
+
+
+
+
+=================================
+
+RYEAR    = REPTYEAR                                   # title year = reporting year
+MTHNAM   = date(SXDATE.year, MM, 1).strftime("%B").upper()  # title month = reporting month
+
+
+
+
+RYEAR    = REPTYEAR                                   # title year = reporting year
+MTHNAM   = date(SXDATE.year, MM, 1).strftime("%B")    # title month = reporting month
+
+
+
+
+=======================================
+
+print("Step 1: Deriving report date (REPTDAT1)...")
+
+BATCH_DATE = get_batch_date(BATCH_SOURCE)
+SDESC      = "PUBLIC ISLAMIC BANK BERHAD"
+
+print(f"  BATCH DATE : {BATCH_DATE:%d/%m/%y}")
+print(f"  SDESC      : {SDESC}")
+
+# ============================================================================
+# STEP 2: WEEK / MONTH / REPORT DATE DERIVATION  (from the batch date)
+#   Batch day 1-8   -> WK 4, report date = last day of previous month
+#   Batch day 9-15  -> WK 1, report date = 8th of current month
+#   Batch day 16-22 -> WK 2, report date = 15th of current month
+#   Batch day 23+   -> WK 3, report date = 22nd of current month
+# ============================================================================
+print("\nStep 2: Deriving week/month bucket (REPTDATE)...")
+
+_day = BATCH_DATE.day
+if 1 <= _day <= 8:
+    WK = "4"
+    REPTDATE = BATCH_DATE.replace(day=1) - timedelta(days=1)
+elif 9 <= _day <= 15:
+    WK = "1"
+    REPTDATE = BATCH_DATE.replace(day=8)
+elif 16 <= _day <= 22:
+    WK = "2"
+    REPTDATE = BATCH_DATE.replace(day=15)
+else:
+    WK = "3"
+    REPTDATE = BATCH_DATE.replace(day=22)
+
+NOWK     = WK                                # CALL SYMPUT('NOWK', WK)
+MM       = REPTDATE.month
+REPTMON  = f"{MM:02d}"                       # Z2.
+REPTYEAR = REPTDATE.strftime("%Y")           # YEAR4.
+REPTDAY  = f"{REPTDATE.day:02d}"             # Z2.
+RDATE    = REPTDATE.strftime("%d/%m/%y")     # DDMMYY8.
+RPDATE   = RDATE
+RYEAR    = REPTYEAR                          # YEAR4.
+MTHNAM   = REPTDATE.strftime("%B").upper()   # MONNAME.
+
+print(f"  WK / NOWK : {WK}")
+print(f"  REPTMON   : {REPTMON}")
+print(f"  REPTYEAR  : {REPTYEAR}")
+print(f"  RDATE     : {RDATE}")
+print(f"  MTHNAM    : {MTHNAM}")
+
+
+
+
+================================
+
+print("Step 1: Deriving report date (REPTDAT1)...")
+
+# ---- FOR VALIDATION: force batch date ----
+# FIXED_DATE = date(2026, 8, 9) - timedelta(days=1)
+# -----------------------------------------------------------
+
+BATCH_DATE = get_batch_date(BATCH_SOURCE)    # use FIXED_DATE here to validate
+SDESC      = "PUBLIC BANK BERHAD"
+
+print(f"  BATCH DATE : {BATCH_DATE:%d/%m/%y}")
+print(f"  SDESC      : {SDESC}")
+
+# ============================================================================
+# STEP 2: WEEK / MONTH / REPORT DATE DERIVATION  (from the batch date)
+#   Batch day 1-8   -> WK 4, report date = last day of previous month
+#   Batch day 9-15  -> WK 1, report date = 8th of current month
+#   Batch day 16-22 -> WK 2, report date = 15th of current month
+#   Batch day 23+   -> WK 3, report date = 22nd of current month
+# ============================================================================
+print("\nStep 2: Deriving week/month bucket (REPTDATE)...")
+
+_day = BATCH_DATE.day
+if 1 <= _day <= 8:
+    WK = "4"
+    REPTDATE = BATCH_DATE.replace(day=1) - timedelta(days=1)
+elif 9 <= _day <= 15:
+    WK = "1"
+    REPTDATE = BATCH_DATE.replace(day=8)
+elif 16 <= _day <= 22:
+    WK = "2"
+    REPTDATE = BATCH_DATE.replace(day=15)
+else:
+    WK = "3"
+    REPTDATE = BATCH_DATE.replace(day=22)
+
+NOWK     = WK                                # CALL SYMPUT('NOWK', WK)
+MM       = REPTDATE.month
+REPTMON  = f"{MM:02d}"                       # Z2.
+REPTYEAR = REPTDATE.strftime("%Y")           # YEAR4.
+REPTDAY  = f"{REPTDATE.day:02d}"             # Z2.
+RDATE    = REPTDATE.strftime("%d/%m/%y")     # DDMMYY8.
+RPDATE   = RDATE
+RYEAR    = REPTYEAR                          # YEAR4.
+MTHNAM   = REPTDATE.strftime("%B")           # MONNAME.
+MTHEND   = REPTDAY                           # Z2.
+
+print(f"  WK / NOWK : {WK}")
+print(f"  REPTMON   : {REPTMON}")
+print(f"  REPTYEAR  : {REPTYEAR}")
+print(f"  RDATE     : {RDATE}")
+print(f"  MTHNAM    : {MTHNAM}")
+print(f"  MTHEND    : {MTHEND}")
