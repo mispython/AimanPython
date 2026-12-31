@@ -52,7 +52,7 @@ NON-FILE / DERIVED INPUTS
 - LOAN.REPTDATE and BNMK.REPTDATE: no reptdate.parquet/.sas7bdat exists.
   Both are derived from REPTDATE.py's get_reptdate_values() (see Steps 1-2).
 - ELG.GOLD&REPTMON&NOWK: a single-row work dataset built inline by this
-  program (Step 4) — not a physical file — and passed to PIBELQ.prtel /
+  program (Step 4) - not a physical file - and passed to PIBELQ.prtel /
   prteli as gold_df.
 """
 
@@ -536,7 +536,7 @@ def _paginate_with_groups(lines: list[str], page_size: int, header_lines: list[s
 
 
 # ============================================================================
-# STEP 4: ELG.GOLD&REPTMON&NOWK  (work dataset, single seed row — not a
+# STEP 4: ELG.GOLD&REPTMON&NOWK  (work dataset, single seed row - not a
 # physical file, see module docstring)
 # DATA ELG.GOLD&REPTMON&NOWK; ELDAY='DAYI'; BNMCODE='4929995000000Y';
 #      AMOUNT=0.00;
@@ -594,7 +594,7 @@ rep4 = rep4_raw.with_columns([
 print(f"  REP4 rows: {len(rep4):,}")
 
 # ============================================================================
-# STEP 6: REP2  (INPUT: BNMK REP2 — see module docstring item 2)
+# STEP 6: REP2  (INPUT: BNMK REP2 - see module docstring item 2)
 # DATA REP2; SET BNMK.REP2&REPTMON&WK REP4; remap codes; build BNMCODG;
 # PROC SORT BY BNMCODG omitted -- the pivot renderer groups by row_col
 # directly, so a pre-sort is unnecessary.
@@ -655,7 +655,7 @@ report1_lines = _render_pivot_report(
 )
 
 # ============================================================================
-# STEP 8: VARIANCE REPORT  (INPUT: BNMS ELSCD + BNM ELW — see module
+# STEP 8: VARIANCE REPORT  (INPUT: BNMS ELSCD + BNM ELW - see module
 # docstring items 3 & 4; PROC SUMMARY REPOV / WALW, MERGE, TABULATE #2)
 # ============================================================================
 print("\nStep 8: Building variance report (KAPITI vs WALKER)...")
@@ -734,7 +734,7 @@ gc.collect()
 
 # ============================================================================
 # STEP 10: PIBELQ DAILY EL DETAIL REPORTS  (%PRTEL DAYA..DAYH, %PRTELI DAYI)
-# Consumes: BNMK REP2 / BNMK TBL1 / BNM ELW / BNMB ELW — all documented
+# Consumes: BNMK REP2 / BNMK TBL1 / BNM ELW / BNMB ELW - all documented
 # in PIBELQ.py's own module docstring, kept as separate physical inputs.
 # ============================================================================
 print("\nStep 10: Rendering PIBELQ daily EL detail reports...")
