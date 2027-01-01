@@ -1,283 +1,178 @@
 ****************************************************
-* Job:      EIMAR201                               *
+* Job:      EIBDEPDP                               *
 * Location: /sas/pythonITD/mis/Job                 *
 *                                                  *
-* Modified: Monday, November 30, 2026, 07:14:01 PM *
+* Modified: Monday, November 30, 2026, 07:14:00 PM *
 ****************************************************
-Program start : 2027/01/01 17:25:19
+Program start : 2027/01/01 21:44:17
 
 1	"""
-2	import gc
-3	from datetime import date, timedelta
+2	from __future__ import annotations
+3	from datetime import date
 4	from pathlib import Path
-5	import duckdb
-6	import tempfile
-7	import pandas as pd
-8	import polars as pl
-9	import pyarrow as pa
-10	import pyarrow.parquet as pq
-11	CTL_DIR        = Path("/sasdata/dwh/control")
-12	CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
-13	CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
-14	BATCH_SOURCE   = "LN"          # SOURCE_SYSTEM_CD used for the report date
-15	TEMP_DIR       = None          # None = system temp; set a path if default temp is too small
-16	BASE_DIR          = Path("/exdwh/host/ln/ccdtemp")
-17	LOANTEMP_FILE     = BASE_DIR / "loantemp.sas7bdat"
-18	INPUT_BRANCH_DIR  = Path("/sasdata/rawdata/lookup")
-19	INPUT_BRANCH_FILE = INPUT_BRANCH_DIR / "LKP_BRANCH"     # BRHFILE - static flat file
-20	OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIMAR")
-21	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-22	CHUNK_ROWS = 500_000
-23	LRECL      = 133          # DCB LRECL=133, RECFM=FBA -> byte 0 is the ASA
-24	PAGE_SIZE    = 60          # lines per page (SAS FILE PRINT default)
-25	HEADER_LINES = 8           # NEWPAGE label emits exactly 8 PUT lines
-26	def get_batch_date(source_system_cd: str) -> date:
-27	                   chunk_rows: int = CHUNK_ROWS, row_limit: int = 0) -> None:
-28	def sas_to_parquet(src: Path, dst: Path, tag: str,
-29	print("Step 1: Deriving report date...")
-Step 1: Deriving report date...
-30	reptdate = get_batch_date(BATCH_SOURCE)
-31	    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
-32	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
-33	    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
-34	    if hit.empty:
-35	    return pd.Timestamp(hit.iloc[0]).date()
-36	RDATE    = reptdate.strftime("%d/%m/%y")   # &RDATE    : DDMMYY8.
-37	RDATE2   = reptdate.strftime("%y%m%d")     # &RDATE    : YYMMDD6.
-38	REPTYEAR = reptdate.strftime("%Y")         # &REPTYEAR : YEAR4.  (unused downstream, kept for parity)
-39	REPTMON  = reptdate.strftime("%m")         # &REPTMON  : Z2.     (unused downstream, kept for parity)
-40	REPTDAY  = reptdate.strftime("%d")         # &REPTDAY  : Z2.     (unused downstream, kept for parity)
-41	OUTPUT_FILE = OUTPUT_DIR / f"CCDTXT3_1_{RDATE2}.txt"
-42	print(f"  Report date : {RDATE}")
-  Report date : 31/12/26
-43	print(f"  Output file : {OUTPUT_FILE.name}")
-  Output file : CCDTXT3_1_261231.txt
-44	print("\nStep 2: Resolving LOANTEMP file...")
+5	from typing import Optional
+6	import pandas as pd
+7	import polars as pl
+8	import saspy
+9	BASE_DIR   = Path("/host_pq/mis")
+10	INPUT_DIR  = BASE_DIR / "input" / "textfile" / "EIBDEPDP"
+11	OUTPUT_DIR = Path("/exdwh/host/epcu")
+12	BNMLD_DIR  = OUTPUT_DIR / "loandisb"
+13	BNMLP_DIR  = OUTPUT_DIR / "loanpymt"
+14	BNMCC_DIR  = OUTPUT_DIR / "crdtpymt"
+15	for _d in (OUTPUT_DIR, BNMLD_DIR, BNMLP_DIR, BNMCC_DIR):
+16	    _d.mkdir(parents=True, exist_ok=True)
+17	CTL_BATCH_FILE = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
+18	BATCH_SOURCE_SYSTEM = "LN"
+19	SASPY_CFGNAME = "default"
+20	SAS_EPOCH = date(1960, 1, 1)
+21	for _directory in (OUTPUT_DIR, BNMLD_DIR, BNMLP_DIR, BNMCC_DIR):
+22	    _directory.mkdir(parents=True, exist_ok=True)
+23	def get_batch_date() -> date:
+24	def to_sas_date(value: Optional[date]) -> Optional[float]:
+25	REPTDATE = get_batch_date()
+26	    ctl = pd.read_sas(CTL_BATCH_FILE, format="sas7bdat", encoding="latin1")
+27	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+28	    batch = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == BATCH_SOURCE_SYSTEM, "BATCH_DTTM"]
+29	    if batch.empty or pd.isna(batch.iloc[0]):
+30	    return pd.Timestamp(batch.iloc[0]).date()
+31	REPTYEAR = f"{REPTDATE.year % 100:02d}"
+32	REPTMON  = f"{REPTDATE.month:02d}"
+33	REPTDAY  = f"{REPTDATE.day:02d}"
+34	RDATE    = to_sas_date(REPTDATE)  # numeric filter key equivalent to SAS &RDATE
+35	    if value is None:
+36	    return float((value - SAS_EPOCH).days)
+37	REPTDATE_YYMMDD = REPTDATE.strftime("%y%m%d")  # date token used in input filenames
+38	def resolve_input_file(prefix: str) -> Path:
+39	DPLD_FILE = resolve_input_file("LN_BNM_LOANDISB_RPT")   # Loan disbursement
+40	    dated_matches = sorted(INPUT_DIR.glob(f"{prefix}*{REPTDATE_YYMMDD}*.txt"))
+41	    if dated_matches:
+42	        return dated_matches[-1]
+43	DPLP_FILE = resolve_input_file("MIS_BNM_LOANPYMT_RPT")  # Loan payment
+44	DPCC_FILE = resolve_input_file("UC_BNM_CRDTPYMT_RPT")   # Credit card payment
+45	_RECORD_LENGTH = 65
+46	_COL_ACCTNO = (0, 11)
+47	_COL_TRANAMT = (12, 23)
+48	_COL_TRANDT = (23, 29)
+49	_COL_TRANTME = (32, 42)
+50	_COL_ONLTRAN = (42, 52)
+51	_COL_CHEQNO = (52, 62)
+52	_COL_CURRCODE = (62, 65)
+53	def read_sas_dataset(file_path: Path) -> pl.DataFrame:
+54	def write_sas_dataset(sas: saspy.SASsession, df: pl.DataFrame, libref: str, table: str) -> None:
+55	def _parse_numeric(raw: str, decimals: int = 0) -> Optional[float]:
+56	def _parse_mmddyy6(raw: str) -> Optional[date]:
+57	def read_fixed_width_file(file_path: Path) -> pl.DataFrame:
+58	def accumulate_monthly(
+59	def main() -> None:
+60	if __name__ == "__main__":
+61	    main()
+62	    print(
+63	        f"[REPTDATE] REPTDATE={REPTDATE} REPTYEAR={REPTYEAR} "
+64	        f"REPTMON={REPTMON} REPTDAY={REPTDAY} RDATE={int(RDATE):05d}"
+[REPTDATE] REPTDATE=2026-12-31 REPTYEAR=26 REPTMON=12 REPTDAY=31 RDATE=24471
+65	    print(f"[INPUT] DPLD={DPLD_FILE}\n[INPUT] DPLP={DPLP_FILE}\n[INPUT] DPCC={DPCC_FILE}")
+[INPUT] DPLD=/host_pq/mis/input/textfile/EIBDEPDP/LN_BNM_LOANDISB_RPT_261231.txt
+[INPUT] DPLP=/host_pq/mis/input/textfile/EIBDEPDP/MIS_BNM_LOANPYMT_RPT_261231.txt
+[INPUT] DPCC=/host_pq/mis/input/textfile/EIBDEPDP/UC_BNM_CRDTPYMT_RPT_261231.txt
+66	    dpld_df = read_fixed_width_file(DPLD_FILE).with_columns(pl.lit(RDATE).alias("REPTDATE"))
+67	        [], [], [], [], [], [], []
+68	    acctno, tranamt, trandt, trantme, onltran, cheqno, currcode = (
+69	    with file_path.open("r", encoding="latin1") as fh:
+70	        for line in fh:
+71	            line = line.rstrip("\r\n")
+72	            if not line.strip():
+73	            line = line.ljust(_RECORD_LENGTH)
+74	            acctno.append(_parse_numeric(line[_COL_ACCTNO[0]:_COL_ACCTNO[1]]))
+75	    text = raw.strip()
+76	    if not text:
+77	    sign = 1
+78	    if text[0] == "-":
+79	    elif text[0] == "+":
+80	    if not text:
+81	    if "." in text:
+82	    if decimals:
+83	    return sign * int(text)
+84	            tranamt.append(_parse_numeric(line[_COL_TRANAMT[0]:_COL_TRANAMT[1]], decimals=2))
+85	        return sign * (int(text) / (10 ** decimals))
+86	            trandt.append(to_sas_date(_parse_mmddyy6(line[_COL_TRANDT[0]:_COL_TRANDT[1]])))
+87	    text = raw.strip()
+88	    if len(text) < 6 or not text.isdigit():
+89	    mm = int(text[0:2])
+90	    dd = int(text[2:4])
+91	    yy = int(text[4:6])
+92	    year = 1900 + yy if yy >= 30 else 2000 + yy
+93	    try:
+94	        return date(year, mm, dd)
+95	            trantme.append(_parse_numeric(line[_COL_TRANTME[0]:_COL_TRANTME[1]]))
+96	            onltran.append(_parse_numeric(line[_COL_ONLTRAN[0]:_COL_ONLTRAN[1]]))
+97	            cheqno.append(_parse_numeric(line[_COL_CHEQNO[0]:_COL_CHEQNO[1]]))
+98	            currcode.append(line[_COL_CURRCODE[0]:_COL_CURRCODE[1]].strip() or None)
+99	    return pl.DataFrame(
+100	            "ACCTNO": acctno,
+101	            "TRANAMT": tranamt,
+102	            "TRANDT": trandt,
+103	            "TRANTME": trantme,
+104	            "ONLTRAN": onltran,
+105	            "CHEQNO": cheqno,
+106	            "CURRCODE": currcode,
+107	        {
+108	            "ACCTNO": pl.Int64,
+109	            "TRANAMT": pl.Float64,
+110	            "TRANDT": pl.Float64,
+111	            "TRANTME": pl.Int64,
+112	            "ONLTRAN": pl.Int64,
+113	            "CHEQNO": pl.Int64,
+114	            "CURRCODE": pl.Utf8,
+115	        schema={
+116	    print("\n--- DPLD (first 10 records) ---")
 
-Step 2: Resolving LOANTEMP file...
-45	print(f"  LOANTEMP : {LOANTEMP_FILE.name}")
-  LOANTEMP : loantemp.sas7bdat
-46	_TMP_DIR       = tempfile.TemporaryDirectory(prefix="EIMAR201_", dir=TEMP_DIR)
-47	LOANTEMP_CACHE = Path(_TMP_DIR.name) / f"{LOANTEMP_FILE.stem}.parquet"
-48	sas_to_parquet(LOANTEMP_FILE, LOANTEMP_CACHE, "LOANTEMP")
-49	    print(f"  [{tag}] Converting {src.name} -> temporary Parquet ...")
-  [LOANTEMP] Converting loantemp.sas7bdat -> temporary Parquet ...
-50	    writer, schema = None, None
-51	    rows_read = 0
-52	    try:
-53	        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
-54	            if row_limit:
-55	            rows_read += len(chunk)
-56	            for col in chunk.columns[chunk.dtypes == object]:
-57	                chunk[col] = chunk[col].astype("string")
-58	            table = pa.Table.from_pandas(chunk, preserve_index=False)
-59	            if writer is None:
-60	                schema = table.schema
-61	                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
-62	            writer.write_table(table)
-63	                table = table.cast(schema)
-64	        if writer is not None:
-65	            writer.close()
-66	    print(f"  [{tag}] Done -- {rows_read:,} rows converted.")
-  [LOANTEMP] Done -- 2,114,325 rows converted.
-67	print("\nStep 3: Reading BRHFILE (branch lookup)...")
+--- DPLD (first 10 records) ---
+117	    print(dpld_df.head(10))
+shape: (10, 8)
+â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+â”‚ ACCTNO     â”† TRANAMT  â”† TRANDT  â”† TRANTME â”† ONLTRAN â”† CHEQNO â”† CURRCODE â”† REPTDATE â”‚
+â”‚ ---        â”† ---      â”† ---     â”† ---     â”† ---     â”† ---    â”† ---      â”† ---      â”‚
+â”‚ i64        â”† f64      â”† f64     â”† i64     â”† i64     â”† i64    â”† str      â”† f64      â”‚
+â•žâ•â•â•â•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•â•¡
+â”‚ 3118352203 â”† 59643.8  â”† 24470.0 â”† 83307   â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 3997182128 â”† 75.6     â”† 24470.0 â”† 91855   â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 3999201831 â”† 41.5     â”† 24470.0 â”† 93132   â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 3997012308 â”† 45000.0  â”† 24470.0 â”† 94356   â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 3241697018 â”† 350000.0 â”† 24470.0 â”† 102932  â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 2860       â”† 98000.0  â”† 24470.0 â”† 104152  â”† 2472    â”† 0      â”† null     â”† 24471.0  â”‚
+â”‚ 3997182128 â”† 32790.0  â”† 24470.0 â”† 105045  â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 3999201831 â”† 309.6    â”† 24470.0 â”† 112047  â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â”‚ 1232       â”† 90600.0  â”† 24470.0 â”† 115151  â”† 2472    â”† 0      â”† null     â”† 24471.0  â”‚
+â”‚ 3997182128 â”† 11249.3  â”† 24470.0 â”† 124811  â”† 1698    â”† 0      â”† MYR      â”† 24471.0  â”‚
+â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+118	    dplp_df = read_fixed_width_file(DPLP_FILE).with_columns(pl.lit(RDATE).alias("REPTDATE"))
+119	    print("\n--- DPLP (first 10 records) ---")
 
-Step 3: Reading BRHFILE (branch lookup)...
-68	def read_brhdata(path: Path) -> pl.DataFrame:
-69	brhdata = read_brhdata(INPUT_BRANCH_FILE)
-70	    rows = []
-71	    with open(path, "rb") as fh:
-72	        for raw in fh:
-73	            line = raw.rstrip(b"\r\n")
-74	            if len(line) < 8:
-75	            branch  = int(line[1:4].decode("latin1").strip() or 0)   # @2 BRANCH 3.
-76	            brhcode = line[5:8].decode("latin1")                     # @6 BRHCODE $3.
-77	            rows.append({"BRANCH": branch, "BRHCODE": brhcode})
-78	    return pl.DataFrame(rows, schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8})
-79	print(f"  BRHDATA rows: {len(brhdata):,}")
-  BRHDATA rows: 376
-80	print("\nStep 4: Building LOANTEM2 (duplicate-output semantics preserved)...")
-
-Step 4: Building LOANTEM2 (duplicate-output semantics preserved)...
-81	    "A": "(HPD-C)",
-82	    "B": "(HP 380/381)",
-83	    "C": "(AITAB)",
-84	    "D": "(-HPD-)",
-85	CAT_TYPE_LABEL = {
-86	con = duckdb.connect(database=":memory:")
-87	loantem2 = con.execute(f"""
-88	        FROM read_parquet('{LOANTEMP_CACHE}')
-89	con.close()
-90	_TMP_DIR.cleanup()
-91	gc.collect()
-92	print(f"  LOANTEM2 rows (with duplication): {len(loantem2):,}")
-  LOANTEM2 rows (with duplication): 0
-93	print("\nStep 5: Building LOANTEMP...")
-
-Step 5: Building LOANTEMP...
-94	loantemp = loantem2.join(brhdata, on="BRANCH", how="left")
+--- DPLP (first 10 records) ---
+120	    print(dplp_df.head(10))
+shape: (3, 8)
+â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”¬â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”
+â”‚ ACCTNO     â”† TRANAMT â”† TRANDT  â”† TRANTME â”† ONLTRAN â”† CHEQNO â”† CURRCODE â”† REPTDATE â”‚
+â”‚ ---        â”† ---     â”† ---     â”† ---     â”† ---     â”† ---    â”† ---      â”† ---      â”‚
+â”‚ i64        â”† f64     â”† f64     â”† i64     â”† i64     â”† i64    â”† str      â”† f64      â”‚
+â•žâ•â•â•â•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•â•ªâ•â•â•â•â•â•â•â•â•â•â•¡
+â”‚ 2067758016 â”† 1501.0  â”† 24470.0 â”† 132155  â”† 5300    â”† 0      â”† 
+â”‚ 8179066540 â”† 600.0   â”† 24470.0 â”† 102151  â”† 5300    â”† 0      â”† 
+â”‚ 8906884334 â”† 108.0   â”† 24470.0 â”† 111144  â”† 5330    â”† 0      â”† 
+â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+121	    dpcc_df = read_fixed_width_file(DPCC_FILE).with_columns(pl.lit(RDATE).alias("REPTDATE"))
+122	        return sign * float(text)
 Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIMAR201.py", line 247, in <module>
-    loantemp = loantem2.join(brhdata, on="BRANCH", how="left")
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/dataframe/frame.py", line 7083, in join
-    self.lazy()
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/lazyframe/frame.py", line 2032, in collect
-    return wrap_df(ldf.collect(callback))
-polars.exceptions.ComputeError: datatypes of join keys don't match - `BRANCH`: i32 on left does not match `BRANCH`: i64 on right
+  File "/sas/pythonITD/mis/Job/EIBDEPDP.py", line 373, in <module>
+    main()
+  File "/sas/pythonITD/mis/Job/EIBDEPDP.py", line 346, in main
+    dpcc_df = read_fixed_width_file(DPCC_FILE).with_columns(pl.lit(RDATE).alias("REPTDATE"))
+  File "/sas/pythonITD/mis/Job/EIBDEPDP.py", line 254, in read_fixed_width_file
+    acctno.append(_parse_numeric(line[_COL_ACCTNO[0]:_COL_ACCTNO[1]]))
+  File "/sas/pythonITD/mis/Job/EIBDEPDP.py", line 210, in _parse_numeric
+    return sign * float(text)
+ValueError: could not convert string to float: '.'
 
-Total time elapsed : 00:04:07
-Program end : 2027/01/01 17:29:27
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-****************************************************
-* Job:      EIMAR301                               *
-* Location: /sas/pythonITD/mis/Job                 *
-*                                                  *
-* Modified: Monday, November 30, 2026, 07:14:01 PM *
-****************************************************
-Program start : 2027/01/01 17:25:25
-
-1	"""
-2	import gc
-3	import re
-4	import calendar
-5	from datetime import date, timedelta
-6	from pathlib import Path
-7	import duckdb
-8	import tempfile
-9	import pandas as pd
-10	import polars as pl
-11	import pyarrow as pa
-12	import pyarrow.parquet as pq
-13	from PBBLNFMT import HP_ACTIVE, format_arrclass
-14	from PBBELF import format_cacbrch
-15	CTL_DIR        = Path("/sasdata/dwh/control")
-16	CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
-17	CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
-18	BATCH_SOURCE   = "LN"          # SOURCE_SYSTEM_CD used for the report date
-19	TEMP_DIR       = None          # None = system temp; set a path if default temp is too small
-20	BASE_DIR          = Path("/exdwh/host/ln/ccdtemp")
-21	LOANTEMP_FILE     = BASE_DIR / "loantemp.sas7bdat"
-22	INPUT_BRANCH_DIR  = Path("/sasdata/rawdata/lookup")
-23	INPUT_BRANCH_FILE = INPUT_BRANCH_DIR / "LKP_BRANCH"     # BRHFILE - static flat file
-24	OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIMAR")
-25	OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-26	CHUNK_ROWS = 500_000
-27	LRECL      = 256          # DCB LRECL=256 (RECFM=FB -> no ASA control byte)
-28	PAGE_LEN   = 60           # not directly used for row counting here (LINECNT drives it)
-29	def get_batch_date(source_system_cd: str) -> date:
-30	                   chunk_rows: int = CHUNK_ROWS, row_limit: int = 0) -> None:
-31	def sas_to_parquet(src: Path, dst: Path, tag: str,
-32	print("Step 1: Deriving report date...")
-Step 1: Deriving report date...
-33	reptdate = get_batch_date(BATCH_SOURCE)      # ctl_dwh_batch_dttm, SOURCE_SYSTEM_CD = LN
-34	    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
-35	    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
-36	    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
-37	    if hit.empty:
-38	    return pd.Timestamp(hit.iloc[0]).date()
-39	if reptdate.month == 1:
-40	    _pmth  = reptdate.month - 1
-41	    _pyear = reptdate.year
-42	PREPTDTE = date(_pyear, _pmth, 1)          # &PREPTDTE : first day of previous month
-43	RDATE    = reptdate.strftime("%d/%m/%y")   # &RDATE    : DDMMYY8.
-44	REPTYEAR = reptdate.strftime("%Y")         # &REPTYEAR : YEAR4.  (unused downstream, kept for parity)
-45	REPTMON  = reptdate.strftime("%m")         # &REPTMON  : Z2.     (unused downstream, kept for parity)
-46	REPTDAY  = reptdate.strftime("%d")         # &REPTDAY  : Z2.     (unused downstream, kept for parity)
-47	print(f"  Report date : {RDATE}")
-  Report date : 31/12/26
-48	print(f"  PREPTDTE    : {PREPTDTE}")
-  PREPTDTE    : 2026-11-01
-49	OUTPUT_FILE = OUTPUT_DIR / f"EIMAR301_{reptdate.strftime('%y%m%d')}.txt"
-50	print(f"  Output file : {OUTPUT_FILE.name}")
-  Output file : EIMAR301_261231.txt
-51	HPD_PRODUCTS: tuple[int, ...] = tuple(HP_ACTIVE)
-52	print("\nStep 2: Resolving LOANTEMP file...")
-
-Step 2: Resolving LOANTEMP file...
-53	print(f"  LOANTEMP : {LOANTEMP_FILE.name}")
-  LOANTEMP : loantemp.sas7bdat
-54	_TMP_DIR       = tempfile.TemporaryDirectory(prefix="EIMAR301_", dir=TEMP_DIR)
-55	LOANTEMP_CACHE = Path(_TMP_DIR.name) / f"{LOANTEMP_FILE.stem}.parquet"
-56	sas_to_parquet(LOANTEMP_FILE, LOANTEMP_CACHE, "LOANTEMP")
-57	    print(f"  [{tag}] Converting {src.name} -> temporary Parquet ...")
-  [LOANTEMP] Converting loantemp.sas7bdat -> temporary Parquet ...
-58	    writer, schema = None, None
-59	    rows_read = 0
-60	    try:
-61	        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
-62	            if row_limit:
-63	            rows_read += len(chunk)
-64	            for col in chunk.columns[chunk.dtypes == object]:
-65	                chunk[col] = chunk[col].astype("string")
-66	            table = pa.Table.from_pandas(chunk, preserve_index=False)
-67	            if writer is None:
-68	                schema = table.schema
-69	                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
-70	            writer.write_table(table)
-71	                table = table.cast(schema)
-72	        if writer is not None:
-73	            writer.close()
-74	    print(f"  [{tag}] Done -- {rows_read:,} rows converted.")
-  [LOANTEMP] Done -- 2,114,325 rows converted.
-75	print("\nStep 3: Reading BRHFILE (branch lookup)...")
-
-Step 3: Reading BRHFILE (branch lookup)...
-76	def read_brhdata(path: Path) -> pl.DataFrame:
-77	brhdata = read_brhdata(INPUT_BRANCH_FILE)
-78	    rows = []
-79	    with open(path, "rb") as fh:
-80	        for raw in fh:
-81	            line = raw.rstrip(b"\r\n")
-82	            if len(line) < 8:
-83	            branch  = int(line[1:4].decode("latin1").strip() or 0)   # @2 BRANCH 3.
-84	            brhcode = line[5:8].decode("latin1")                     # @6 BRHCODE $3.
-85	            rows.append({"BRANCH": branch, "BRHCODE": brhcode})
-86	    return pl.DataFrame(rows, schema={"BRANCH": pl.Int64, "BRHCODE": pl.Utf8})
-87	print(f"  BRHDATA rows: {len(brhdata):,}")
-  BRHDATA rows: 376
-88	print("\nStep 4: Building LNTEMP...")
-
-Step 4: Building LNTEMP...
-89	def build_lntemp(cache_path: Path, hpd_products: tuple[int, ...]) -> pl.DataFrame:
-90	lntemp = build_lntemp(LOANTEMP_CACHE, HPD_PRODUCTS)
-91	        if hpd_products
-92	        f"CAST(PRODUCT AS INTEGER) IN ({','.join(str(p) for p in hpd_products)})"
-93	    product_filter = (
-94	    con = duckdb.connect(database=":memory:")
-95	    df = con.execute(f"""
-96	        FROM read_parquet('{cache_path}')
-97	          AND {product_filter}
-98	    con.close()
-99	    return df
-100	_TMP_DIR.cleanup()          # the only read of the temporary Parquet is done
-101	lntemp = lntemp.join(brhdata, on="BRANCH", how="left")
-Traceback (most recent call last):
-  File "/sas/pythonITD/mis/Job/EIMAR301.py", line 319, in <module>
-    lntemp = lntemp.join(brhdata, on="BRANCH", how="left")
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/dataframe/frame.py", line 7083, in join
-    self.lazy()
-  File "/sas/pythonITD/mis/lib64/python3.9/site-packages/polars/lazyframe/frame.py", line 2032, in collect
-    return wrap_df(ldf.collect(callback))
-polars.exceptions.ComputeError: datatypes of join keys don't match - `BRANCH`: i32 on left does not match `BRANCH`: i64 on right
-
-Total time elapsed : 00:04:10
-Program end : 2027/01/01 17:29:36
+Total time elapsed : 00:00:03
+Program end : 2027/01/01 21:44:21
