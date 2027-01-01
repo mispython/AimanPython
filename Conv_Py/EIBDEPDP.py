@@ -2,7 +2,7 @@
 Program : EIBDEPDP.py
 Purpose : Daily accumulation of BNM EPCU data (loan disbursement,
           loan payment, credit card payment) into monthly datasets.
-
+-
 ORIGINAL JCL (kept for traceability):
 //EIBDEPDP JOB MSGCLASS=X,MSGLEVEL=(1,1),REGION=8M
 /*JOBPARM S=S1M1
@@ -40,13 +40,15 @@ import saspy
 # ============================================================
 # Production Path
 BASE_DIR   = Path("/host_pq/mis")
-INPUT_DIR  = BASE_DIR / "input" / "textfile"
+INPUT_DIR  = BASE_DIR / "input" / "textfile" / "EIBDEPDP"
 
 # OUTPUT_DIR = BASE_DIR / "input" / "EPCU"
-OUTPUT_DIR = Path("/exdwh/epcu")
+OUTPUT_DIR = Path("/exdwh/host/epcu")
 BNMLD_DIR  = OUTPUT_DIR / "loandisb"
 BNMLP_DIR  = OUTPUT_DIR / "loanpymt"
-BNMCC_DIR  = OUTPUT_DIR / "crdtpymt"
+BNMCC_DIR  = OUTPUT_DIR / "crdtpymt" 
+for _d in (OUTPUT_DIR, BNMLD_DIR, BNMLP_DIR, BNMCC_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
 # # Testing Path
 # BASE_DIR = Path("/sas/python/virt_edw/Data_Warehouse/MIS/XMIS")
@@ -131,11 +133,15 @@ def resolve_input_file(prefix: str) -> Path:
 
     raise FileNotFoundError(f"Input file for {prefix} not found in {INPUT_DIR}")
 
+# Production input name
+DPLD_FILE = resolve_input_file("LN_BNM_LOANDISB_RPT")   # Loan disbursement
+DPLP_FILE = resolve_input_file("MIS_BNM_LOANPYMT_RPT")  # Loan payment
+DPCC_FILE = resolve_input_file("UC_BNM_CRDTPYMT_RPT")   # Credit card payment
 
-DPLD_FILE = resolve_input_file("DPLD")  # Loan disbursement
-DPLP_FILE = resolve_input_file("DPLP")  # Loan payment
-DPCC_FILE = resolve_input_file("DPCC")  # Credit card payment
-
+# # Testing input name
+# DPLD_FILE = resolve_input_file("DPLD")  # Loan disbursement
+# DPLP_FILE = resolve_input_file("DPLP")  # Loan payment
+# DPCC_FILE = resolve_input_file("DPCC")  # Credit card payment
 
 # ============================================================
 # FIXED-WIDTH COLUMN SPECIFICATION
