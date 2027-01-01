@@ -6,3 +6,16 @@ print(con.execute(f"""
     GROUP BY CHECKDT
     ORDER BY CHECKDT
 """).pl())
+
+
+
+
+
+print(con.execute(f"""
+    SELECT COUNT(*) AS N_HP,
+           COUNT(*) FILTER (WHERE CAST(ISSDTE AS INTEGER) >= 13880) AS N_FROM_1998,   -- 13880 = 01JAN1998
+           MIN(DATE '1960-01-01' + CAST(ISSDTE AS INTEGER)) AS MIN_ISSDTE,
+           MAX(DATE '1960-01-01' + CAST(ISSDTE AS INTEGER)) AS MAX_ISSDTE
+    FROM read_parquet('{LOANTEMP_CACHE}')
+    WHERE CAST(PRODUCT AS INTEGER) IN (128,130,380,381,700,705)
+""").pl())
