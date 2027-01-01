@@ -3,11 +3,11 @@
 Program : EIMAR102.py
 Purpose : Loans in Arrears Report for HPCCD (Month-End Version)
           Old program: LNCCD002.
-          Continuation of EIMAR101 — reads EIMAR101's CCDTXT2 output
+          Continuation of EIMAR101 â€” reads EIMAR101's CCDTXT2 output
           (SAP.PBB.CCDTXT2, opened DISP=MOD in the original JCL) and
           appends this program's own report content onto it, writing
           the combined result to a new EIMAR102 output path.
-
+-
           Produces two report sections onto CCDTXT2:
             - EIMAR102-A : main 17-bucket (ARREAR)   report, always run
             - EIMAR102-B : special 15-bucket (ARREAR2) report, run ONLY
@@ -258,7 +258,7 @@ loantem2 = con.execute(f"""
 """).pl()
 
 con.close()
-TMP_DIR.cleanup()
+_TMP_DIR.cleanup()
 gc.collect()
 print(f"  LOANTEM2 rows: {len(loantem2):,}")
 
@@ -282,7 +282,7 @@ print(f"  LOANTEMP rows: {len(loantemp):,}")
 # FORMATTING HELPERS
 # ============================================================================
 def _fmt_comma(value, width, decimals=0):
-    """COMMAw.d equivalent – commas if they fit, otherwise no commas."""
+    """COMMAw.d equivalent â€“ commas if they fit, otherwise no commas."""
     if value is None:
         return " " * width
     try:
@@ -310,7 +310,7 @@ def _fmt_comma(value, width, decimals=0):
 
 
 def _fmt_z(value, width: int) -> str:
-    """Zw. equivalent — zero-padded integer."""
+    """Zw. equivalent â€” zero-padded integer."""
     return f"{int(value or 0):0{width}d}"
 
 # ============================================================================
@@ -333,7 +333,7 @@ def _finalize(buf: list, asa_char: str) -> str:
     return "".join(buf)
 
 # ============================================================================
-# MAIN REPORT (EIMAR102-A) — 17 buckets, keyed on ARREAR
+# MAIN REPORT (EIMAR102-A) â€” 17 buckets, keyed on ARREAR
 # ============================================================================
 def _build_header_main(progid: str, type_label: str, pagecnt: int) -> list:
     lines = []
@@ -541,7 +541,7 @@ def _build_total_main(totamt: dict, totacc: dict) -> list:
     return lines  # 7 lines
 
 # ============================================================================
-# DAY-15 SUB-REPORT (EIMAR102-B) — 15 buckets, keyed on ARREAR2
+# DAY-15 SUB-REPORT (EIMAR102-B) â€” 15 buckets, keyed on ARREAR2
 # Mirrors %MACRO PROC15, only executed when REPTDAY = '15'.
 # ============================================================================
 def _build_header_day15(progid: str, type_label: str, pagecnt: int) -> list:
@@ -833,7 +833,7 @@ if RUN_DAY15_REPORT:
     )
     print(f"  EIMAR102-B lines: {len(lines_b):,}")
 else:
-    print("\nStep 8: REPTDAY <> '15' — EIMAR102-B sub-report skipped.")
+    print("\nStep 8: REPTDAY <> '15' â€” EIMAR102-B sub-report skipped.")
     lines_b = []
 
 # ============================================================================
@@ -846,7 +846,7 @@ else:
 print("\nStep 9: Locating EIMAR101's CCDTXT2 output to append onto...")
 
 # Same physical dataset (SAP.PBB.CCDTXT2, DISP=MOD) -> fixed name, no date to scan for
-eimar101_file = OUTPUT_FILE
+eimar101_file = EIMAR101_OUTPUT_DIR / f"CCDTXT2_1_{RDATE}.txt"
 if not eimar101_file.exists():
     raise FileNotFoundError(
         f"EIMAR101 output not found: {eimar101_file}. EIMAR101.py must run before EIMAR102.py."
