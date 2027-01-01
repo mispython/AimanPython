@@ -1,20 +1,51 @@
-def _parse_numeric(raw: str, decimals: int = 0) -> Optional[float]:
-    """Replicate SAS numeric informat parsing (w. / w.d), including an
-    implied decimal point when no explicit '.' is present in the field.
-    Blank fields and a lone '.' become SAS missing (None). Any other
-    invalid value also becomes missing, with a note in the log, as SAS
-    does for invalid data.
-    """
-    text = raw.strip()
-    if not text or text == ".":
-        return None
+def read_brhdata(path: Path) -> pl.DataFrame:
+    rows = []
+    with open(path, "rb") as fh:
+        for raw in fh:
+            line = raw.rstrip(b"\r\n")
+            if len(line) < 8:
+                continue
+            branch  = int(line[1:4].decode("latin1").strip() or 0)   # @2 BRANCH 3.
+            brhcode = line[5:8].decode("latin1")                     # @6 BRHCODE $3.
+            rows.append({"BRANCH": branch, "BRHCODE": brhcode})
+    # Int32 matches DuckDB's CAST(BRANCH AS INTEGER)
+    return pl.DataFrame(rows, schema={"BRANCH": pl.Int32, "BRHCODE": pl.Utf8})
 
-    try:
-        if "." in text:
-            return float(text)
-        value = int(text)
-    except ValueError:
-        print(f"NOTE: Invalid numeric data '{text}' - set to missing")
-        return None
 
-    return value / (10 ** decimals) if decimals else value
+
+
+def build_loan1(loan_df: pl.DataFrame) -> pl.DataFrame:
+    base = loan_df.with_columns(
+        pl.when(pl.col("BORSTAT") == "F").then(15).otherwise(pl.col("ARREAR2")).alias("ARREAR2")
+    )
+    base = base.with_columns([
+        pl.col("ARREAR2").map_elements(format_arrclass, return_dtype=pl.Utf8).alias("ARREARS"),
+        pl.col("BRANCH").map_elements(format_cacbrch, return_dtype=pl.Utf8).alias("CACBR"),
+    ])
+
+    # Three independent IF/OUTPUT blocks: 380/381 appear in both CAT A and CAT B
+    blocks = [
+        base.filter(pl.col("PRODUCT").is_in(list(products))).with_columns([
+            pl.lit(label).alias("CAT"),
+            pl.lit(type_label.ljust(30)).alias("TYPE"),
+        ])
+        for label, products, type_label in (
+            ("A", _CAT_A_PRODUCTS, "HP DIRECT(CONV) "),
+            ("C", _CAT_C_PRODUCTS, "AITAB "),
+            ("B", _CAT_B_PRODUCTS, "HP (380,381) "),
+        )
+    ]
+    return pl.concat(blocks, how="vertical")
+
+
+
+
+def summarise(df: pl.DataFrame) -> pl.DataFrame:
+    """PROC SUMMARY NWAY CLASS BRHCODE PAYDESC; VAR BALANCE; OUTPUT SUM= (freq->NOACCT)."""
+    if len(df) == 0:
+        return pl.DataFrame(schema={"BRHCODE": pl.Utf8, "PAYDESC": pl.Utf8, "NOACCT": pl.Int64, "BALANCE": pl.Float64})
+    return (
+        df.with_columns(pl.col("BRHCODE").fill_null(""))
+        .group_by(["BRHCODE", "PAYDESC"])
+        .agg([pl.len().alias("NOACCT"), pl.col("BALANCE").sum().alias("BALANCE")])
+    )
