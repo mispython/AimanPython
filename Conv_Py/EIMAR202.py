@@ -13,7 +13,7 @@ Purpose : Outstanding Loans Classified as NPL Report for CCD PFB
             EIMAR201, but under an "NPL" title, and APPENDS it onto
             EIMAR202's own output file (SAP.PBB.CCDTXT3, DISP=MOD),
             since EIMAR202 is a direct continuation of EIMAR201's run.
-
+-
 Original JCL notes (kept for traceability):
     //EIMAR202  EXEC SAS609                -> no DELETE step here (unlike
                                                 EIMAR201) -- CCDTXT3 is opened
@@ -47,13 +47,21 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
+import tempfile
 import pandas as pd
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-# from REPTDATE import get_reptdate_values
-# from input_date import get_latest_file
+# ============================================================================
+# CONTROL PATH
+# ============================================================================
+# Control files (report date = ctl_dwh_batch_dttm, SFTP login = ctl_dwh_sftp_info)
+CTL_DIR        = Path("/sasdata/dwh/control")
+CTL_BATCH_DTTM = CTL_DIR / "ctl_dwh_batch_dttm.sas7bdat"
+CTL_SFTP_INFO  = CTL_DIR / "ctl_dwh_sftp_info.sas7bdat"
+BATCH_SOURCE   = "LN"          # SOURCE_SYSTEM_CD used for the report date
+TEMP_DIR       = None          # None = system temp; set a path if default temp is too small
 
 # ============================================================================
 # PATH CONFIGURATION
@@ -64,7 +72,7 @@ LOANTEMP_FILE     = BASE_DIR / "loantemp.sas7bdat"
 INPUT_BRANCH_DIR  = Path("/sasdata/rawdata/lookup")
 INPUT_BRANCH_FILE = INPUT_BRANCH_DIR / "LKP_BRANCH"     # BRHFILE - static flat file
 
-OUTPUT_DIR      = Path("/host_pq/mis/output/ln/report/EIMAR")
+OUTPUT_DIR      = Path("/host_pq/mis/output/report/EIMAR")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # Input: EIMAR201's own output file. EIMAR202 (CCDTXT3 DD DISP=MOD on the
@@ -97,18 +105,56 @@ LRECL      = 133          # Inherited DCB from EIMAR201's SASLIST: LRECL=133,
 PAGE_SIZE    = 60          # lines per page (SAS FILE PRINT default)
 HEADER_LINES = 8           # NEWPAGE label emits exactly 8 PUT lines
 
+
+def get_batch_date(source_system_cd: str) -> date:
+    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
+    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
+    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
+    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
+    if hit.empty:
+        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
+    return pd.Timestamp(hit.iloc[0]).date()
+
+
+def sas_to_parquet(src: Path, dst: Path, tag: str,
+                   chunk_rows: int = CHUNK_ROWS, row_limit: int = 0) -> None:
+    """Chunked .sas7bdat -> Parquet. Schema is locked on the first chunk."""
+    print(f"  [{tag}] Converting {src.name} -> temporary Parquet ...")
+    writer, schema = None, None
+    rows_read = 0
+    try:
+        for chunk in pd.read_sas(str(src), encoding="latin1", chunksize=chunk_rows):
+            if row_limit:
+                if rows_read >= row_limit:
+                    break
+                chunk = chunk.iloc[: row_limit - rows_read].copy()
+            rows_read += len(chunk)
+            # Force text columns to string so an all-null first chunk doesn't lock a null type
+            for col in chunk.columns[chunk.dtypes == object]:
+                chunk[col] = chunk[col].astype("string")
+            table = pa.Table.from_pandas(chunk, preserve_index=False)
+            if writer is None:
+                schema = table.schema
+                writer = pq.ParquetWriter(str(dst), schema, compression="snappy")
+            else:
+                table = table.cast(schema)
+            writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
+    print(f"  [{tag}] Done -- {rows_read:,} rows converted.")
+
+
 # ============================================================================
 # STEP 1: REPORT DATE  (DATA _NULL_; SET BNM.REPTDATE; ...)
 # ============================================================================
 print("Step 1: Deriving report date...")
 
-# reptdate_values = get_reptdate_values(year_format="%Y")
-# reptdate        = reptdate_values.reptdate
+# # Testing purposes
+# reptdate = date(2026, 7, 31)
 
-# reptdate = date.today() - timedelta(days=1)
-
-# Testing purposes
-reptdate = date(2026, 7, 31)
+# Report date from ctl_dwh_batch_dttm (SOURCE_SYSTEM_CD = LN)
+reptdate = get_batch_date(BATCH_SOURCE)
 
 RDATE    = reptdate.strftime("%d/%m/%y")   # &RDATE    : DDMMYY8.
 RDATE2   = reptdate.strftime("%y%m%d")     # &RDATE    : YYMMDD6.
@@ -116,8 +162,8 @@ REPTYEAR = reptdate.strftime("%Y")         # &REPTYEAR : YEAR4.  (unused downstr
 REPTMON  = reptdate.strftime("%m")         # &REPTMON  : Z2.     (unused downstream, kept for parity)
 REPTDAY  = reptdate.strftime("%d")         # &REPTDAY  : Z2.     (unused downstream, kept for parity)
 
-EIMAR201_FILE = EIMAR201_DIR / f'EIMAR201_{RDATE2}.txt'
-OUTPUT_FILE = OUTPUT_DIR / f'EIMAR202_{RDATE2}.txt'
+EIMAR201_FILE = EIMAR201_DIR / f"CCDTXT3_1_{RDATE2}.txt"
+OUTPUT_FILE   = OUTPUT_DIR / f"CCDTXT3_2_{RDATE2}.txt"
 
 # print(f"  Report date : {RDATE}")
 # print(f"  Output file : {OUTPUT_FILE.name} (append mode)")
@@ -134,58 +180,9 @@ print(f"  Output file : {OUTPUT_FILE.name}")
 print("\nStep 2: Resolving LOANTEMP file...")
 print(f"  LOANTEMP : {LOANTEMP_FILE.name}")
 
-LOANTEMP_CACHE = CACHE_DIR / f"{LOANTEMP_FILE.stem}.parquet"
-
-
-def _cache_is_fresh(sas_path: Path, cache_path: Path) -> bool:
-    """Return True when the Parquet cache is newer than the source SAS file."""
-    return (
-        cache_path.exists()
-        and cache_path.stat().st_mtime >= sas_path.stat().st_mtime
-    )
-
-
-def sas_to_parquet(sas_path: Path, cache_path: Path, tag: str) -> None:
-    """Convert a large .sas7bdat to Parquet in streaming chunks (EIBDLN1M pattern)."""
-    print(f"  [{tag}] Converting {sas_path.name} -> {cache_path.name} ...")
-    writer = None
-    schema = None
-    total  = 0
-
-    reader = pd.read_sas(sas_path, encoding="latin1", chunksize=CHUNK_ROWS)
-    for chunk in reader:
-        table = pa.Table.from_pandas(chunk, preserve_index=False)
-
-        if schema is None:
-            schema = table.schema
-            writer = pq.ParquetWriter(cache_path, schema, compression="snappy")
-        else:
-            cast_arrays = []
-            for field in schema:
-                col = table.column(field.name)
-                if col.type != field.type:
-                    try:
-                        col = col.cast(field.type, safe=False)
-                    except Exception as e:
-                        print(f"  [{tag}] WARNING: cannot cast '{field.name}': {e} -- filling nulls")
-                        col = pa.nulls(len(col), type=field.type)
-                cast_arrays.append(col)
-            table = pa.Table.from_arrays(cast_arrays, schema=schema)
-
-        writer.write_table(table)
-        total += len(chunk)
-        del chunk, table
-        gc.collect()
-
-    if writer:
-        writer.close()
-    print(f"  [{tag}] Done -- {total:,} rows cached.")
-
-
-if not _cache_is_fresh(LOANTEMP_FILE, LOANTEMP_CACHE):
-    sas_to_parquet(LOANTEMP_FILE, LOANTEMP_CACHE, "LOANTEMP")
-else:
-    print("  [LOANTEMP] Cache fresh -- skipping conversion.")
+_TMP_DIR       = tempfile.TemporaryDirectory(prefix="EIMAR202_", dir=TEMP_DIR)
+LOANTEMP_CACHE = Path(_TMP_DIR.name) / f"{LOANTEMP_FILE.stem}.parquet"
+sas_to_parquet(LOANTEMP_FILE, LOANTEMP_CACHE, "LOANTEMP")
 
 # ============================================================================
 # STEP 3: READ BRHFILE  (fixed-width flat file, LRECL=80)
@@ -272,6 +269,7 @@ loan1_cat = con.execute(f"""
 """).pl()
 
 con.close()
+_TMP_DIR.cleanup()
 gc.collect()
 print(f"  LOAN1 rows (with duplication): {len(loan1_cat):,}")
 
@@ -371,7 +369,7 @@ def _fmt_comma(value, width: int, decimals: int = 0) -> str:
     else:
         s_with_comma = f"{v:,.0f}"
 
-    # 2. If it fits within the width, return it right‑aligned
+    # 2. If it fits within the width, return it rightâ€‘aligned
     if len(s_with_comma) <= width:
         return s_with_comma.rjust(width)
 
