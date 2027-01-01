@@ -3,16 +3,16 @@
 Program : EIMAR104.py
 Purpose : Loans in Arrears Classified as NPL Report for HPCCD
           (Month-End Version). Old program: LNCCD004.
-          Continuation of EIMAR103 — reads EIMAR103's CCDTXT2 output
+          Continuation of EIMAR103 â€” reads EIMAR103's CCDTXT2 output
           (SAP.PBB.CCDTXT2, opened DISP=MOD in the original JCL) and
           appends this program's own report content onto it, writing
           the combined result to a new EIMAR104 output path.
 
           Produces a single report section onto CCDTXT2 (17-bucket,
           ARREAR), PROGRAM-ID hard-coded 'EIMAR104' (no -A/-B split).
-
+-
 NOTE (NKW/SAM email 19-OCT-2001): BORSTAT 'I' exclusion for Housing Loan
-and Fixed Loan was removed from this program per that instruction — this
+and Fixed Loan was removed from this program per that instruction â€” this
 is already reflected in the SAS source as-is (no further code change
 needed here beyond faithfully reproducing the existing filter logic).
 """
@@ -21,6 +21,7 @@ import os
 import gc
 import duckdb
 import tempfile
+import paramiko
 import polars as pl
 import pandas as pd
 import pyarrow as pa
@@ -262,7 +263,7 @@ print(f"  BRHDATA rows: {len(brhdata):,}")
 # USER5='N') is always a subset of the outer gate (which additionally
 # allows CENSUS9='9' on its own). Since CENSUS9 is never re-tested inside
 # the per-CAT condition, a row admitted to the outer DO block solely via
-# CENSUS9='9' can never satisfy any per-CAT condition on its own — the
+# CENSUS9='9' can never satisfy any per-CAT condition on its own â€” the
 # outer gate is therefore logically redundant for output purposes, but is
 # still evaluated explicitly below (as OUTER_GATE) to mirror the SAS
 # nesting exactly.
@@ -361,7 +362,7 @@ print(f"  LOAN1 rows (after merge): {len(loan1):,}")
 # FORMATTING HELPERS
 # ============================================================================
 def _fmt_comma(value, width, decimals=0):
-    """COMMAw.d equivalent – commas if they fit, otherwise no commas."""
+    """COMMAw.d equivalent â€“ commas if they fit, otherwise no commas."""
     if value is None:
         return " " * width
     try:
@@ -386,7 +387,7 @@ def _fmt_comma(value, width, decimals=0):
 
 
 def _fmt_z(value, width: int) -> str:
-    """Zw. equivalent — zero-padded integer."""
+    """Zw. equivalent â€” zero-padded integer."""
     return f"{int(value or 0):0{width}d}"
 
 # ============================================================================
@@ -724,7 +725,7 @@ print(f"  EIMAR104 lines: {len(lines_a):,}")
 # ============================================================================
 print("\nStep 8: Locating EIMAR103's CCDTXT2 output to append onto...")
 
-eimar103_file = OUTPUT_FILE
+eimar103_file = EIMAR103_OUTPUT_DIR / f"CCDTXT2_3_{RDATE}.txt"
 if not eimar103_file.exists():
     raise FileNotFoundError(
         f"EIMAR103 output not found: {eimar103_file}. EIMAR103.py must run before EIMAR104.py."
