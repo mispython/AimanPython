@@ -1,102 +1,20 @@
-# ------------------------------------------------------------------
-# NOTE ON REMOVED IMPORTS:
-#   from GET_BATCH_DATE import first_date_of_month, get_past_n_date
-#   from EDW_TRANSFORMATION import get_sftp_info
-#
-# These modules are NOT imported directly because importing them also
-# executes their unrelated top-level dependencies (sas7bdat library,
-# requests/HTTPBasicAuth for Azure DevOps, oracledb, and
-# PASSWORD_DECRYPTOR.decrypt_password), several of which are not
-# installed on this server and are not needed by this program.
-# get_sftp_info() is reproduced below. The report date is read from the
-# DWH batch control file, so first_date_of_month() and
-# get_past_n_date() are not needed.
-# ------------------------------------------------------------------
-
-# ------------------------------------------------------------
-# CONTROL FILE CONFIGURATION (batch date)
-# ------------------------------------------------------------
-CTL_BATCH_DTTM = Path("/sasdata/dwh/control/ctl_dwh_batch_dttm.sas7bdat")
-BATCH_SOURCE   = "SAS"              # SOURCE_SYSTEM_CD used for this program
-
-# Annual job: runs only when the batch date is 30 September
-REQUIRED_MONTH = 9
-REQUIRED_DAY   = 30
-
-
-def get_batch_date(source_system_cd: str) -> date:
-    """Read BATCH_DTTM for the given SOURCE_SYSTEM_CD from the control file."""
-    ctl = pd.read_sas(str(CTL_BATCH_DTTM), encoding="latin1")
-    ctl["SOURCE_SYSTEM_CD"] = ctl["SOURCE_SYSTEM_CD"].astype(str).str.strip()
-    hit = ctl.loc[ctl["SOURCE_SYSTEM_CD"] == source_system_cd, "BATCH_DTTM"]
-    if hit.empty:
-        raise ValueError(f"SOURCE_SYSTEM_CD '{source_system_cd}' not found in {CTL_BATCH_DTTM}")
-    return pd.Timestamp(hit.iloc[0]).date()
-
-
-
-
-# ------------------------------------------------------------
-# REPORT DATE (from batch control file, SOURCE_SYSTEM_CD = SAS)
-# ------------------------------------------------------------
-reptdate: date = get_batch_date(BATCH_SOURCE)
-
-# Filename suffix: YYMMDD only, no dashes, no time (e.g. "260930")
-_ts: str = reptdate.strftime("%y%m%d")
-
-
-
-
-def print_reptdate() -> None:
+def _parse_numeric(raw: str, decimals: int = 0) -> Optional[float]:
+    """Replicate SAS numeric informat parsing (w. / w.d), including an
+    implied decimal point when no explicit '.' is present in the field.
+    Blank fields and a lone '.' become SAS missing (None). Any other
+    invalid value also becomes missing, with a note in the log, as SAS
+    does for invalid data.
     """
-    Equivalent of: DATA REPTDATE; REPTDATE = TODAY()-DAY(TODAY());
-    The date is taken from the DWH batch control file.
-    """
-    print(f"[REPTDATE] Report date (REPTDT): {reptdate}")
+    text = raw.strip()
+    if not text or text == ".":
+        return None
 
+    try:
+        if "." in text:
+            return float(text)
+        value = int(text)
+    except ValueError:
+        print(f"NOTE: Invalid numeric data '{text}' - set to missing")
+        return None
 
-
-
-def main() -> None:
-    print_reptdate()
-
-    # Date gate: exit successfully (exit code 0) if not 30 September
-    if (reptdate.month, reptdate.day) != (REQUIRED_MONTH, REQUIRED_DAY):
-        print(f"[SKIP] Batch date {reptdate} is not 30 September. Nothing to process.")
-        return
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    # DEL01 / DEL02 (IEFBR14 delete-old-output step): equivalent behaviour
-    # is achieved by opening the output files in write ("w") mode below,
-    # which truncates/overwrites any pre-existing file.
-
-    equ_records = read_equ_file(EQU_FILE)
-    bos_records = read_bos_file(BOS_FILE)
-
-    conso = build_conso(bos_records, equ_records)
-
-    write_csv_output(conso, OUTPUT_CSV_FILE)
-    write_xls_output(conso, OUTPUT_XLS_FILE)
-
-    # print("\n[RESULT] Consolidated records (FICODE, UTCIC, UTDOB, BRANCH, UTDOC):")
-    # for rec in conso:
-    #     print(
-    #         f"{rec['FICODE']},{rec['UTCIC']},{rec['UTDOB']},"
-    #         f"{rec['BRANCH']},{rec['UTDOC']}"
-    #     )
-
-    print(f"[OUTPUT] CSV written to : {OUTPUT_CSV_FILE}")
-    print(f"[OUTPUT] XLS written to : {OUTPUT_XLS_FILE}")
-
-    # ------------------------------------------------------------
-    # //RUNSFTP EXEC COZBATCH ... (FTP TO PIVSVFIL101 - PIVB ADMIN FILE SERVER)
-    # ------------------------------------------------------------
-    print("\nUploading reports to PIVSVFIL101 - PIVB Admin File Server via SFTP...")
-    sftp_upload_to_pivb(OUTPUT_CSV_FILE, OUTPUT_XLS_FILE)
-
-
-
-
-      if (date.today().month, date.today().day) == (10, 1):
-          raise RuntimeError(f"Run date is 1 October but batch date is {reptdate}")
+    return value / (10 ** decimals) if decimals else value
