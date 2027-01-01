@@ -1,90 +1,10 @@
-================================================================================
-ORIGINAL PARQUET SCHEMA
-================================================================================
-Total Rows    : 9
-Total Columns : 17
-   1. REPTDATE                       Date
-   2. ID                             Int32
-   3. TOTFCYFD                       Float64
-   4. NOACCT                         Decimal(precision=38, scale=0)
-   5. OSACCT                         Decimal(precision=38, scale=0)
-   6. USD                            Float64
-   7. NZD                            Float64
-   8. AUD                            Float64
-   9. GBP                            Float64
-  10. HKD                            Float64
-  11. SGD                            Float64
-  12. EUR                            Float64
-  13. JPY                            Float64
-  14. CAD                            Float64
-  15. CNY                            Float64
-  16. CHF                            Float64
-  17. THB                            Float64
-
-================================================================================
-NEW PARQUET SCHEMA
-================================================================================
-Total Rows    : 48
-Total Columns : 17
-   1. REPTDATE                       Date
-   2. ID                             Float64
-   3. AUD                            Float64
-   4. CAD                            Float64
-   5. CHF                            Float64
-   6. CNY                            Float64
-   7. EUR                            Float64
-   8. GBP                            Float64
-   9. HKD                            Float64
-  10. JPY                            Float64
-  11. NZD                            Float64
-  12. SGD                            Float64
-  13. THB                            Float64
-  14. USD                            Float64
-  15. TOTFCYFD                       Float64
-  16. NOACCT                         Float64
-  17. OSACCT                         Float64
-
-================================================================================
-COLUMN DIFFERENCE CHECK
-================================================================================
-Missing Columns : []
-Extra Columns   : []
-
-================================================================================
-DATA TYPE DIFFERENCE CHECK
-================================================================================
-ID                             Original: Int32 | New: Float64
-NOACCT                         Original: Decimal(precision=38, scale=0) | New: Float64
-OSACCT                         Original: Decimal(precision=38, scale=0) | New: Float64
-
-================================================================================
-REARRANGING NEW DATASET
-================================================================================
-Column rearrangement completed.
-Column arrangement verified successfully.
-
-Original vs Rearranged New Dataset:
-   1. REPTDATE
-   2. ID
-   3. TOTFCYFD
-   4. NOACCT
-   5. OSACCT
-   6. USD
-   7. NZD
-   8. AUD
-   9. GBP
-  10. HKD
-  11. SGD
-  12. EUR
-  13. JPY
-  14. CAD
-  15. CNY
-  16. CHF
-  17. THB
-
-================================================================================
-COMPLETED
-================================================================================
-Output File: /sas/python/virt_edw/Data_Warehouse/MIS/XMIS/output/EIBDRBDP/parquet/baru_v2
-Total Rows : 48
-Total Cols : 17
+Step 4: Building LOANTEM2 (duplicate-output semantics preserved)...
+shape: (1, 3)
+┌─────────┬─────────┬─────────┐
+│ CHECKDT ┆ N       ┆ N_HP    │
+│ ---     ┆ ---     ┆ ---     │
+│ f64     ┆ i64     ┆ i64     │
+╞═════════╪═════════╪═════════╡
+│ 0.0     ┆ 2114325 ┆ 1074731 │
+└─────────┴─────────┴─────────┘
+  LOANTEM2 rows (with duplication): 0
