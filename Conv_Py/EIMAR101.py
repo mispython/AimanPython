@@ -7,12 +7,14 @@ Purpose : Loans in Arrears Report for HPCCD (Month-End Version)
                          (ASA carriage control, LRECL=133, RECFM=FBA)
             - CCDTXT7A : Semicolon-delimited branch summary extract
                          (RECFM=FB, LRECL=400)
+                         -
 """
 
 import os
 import gc
 import duckdb
 import tempfile
+import paramiko
 import pandas as pd
 import polars as pl
 import pyarrow as pa
@@ -331,7 +333,7 @@ print(f"  LOANTEMP rows: {len(loantemp):,}")
 # FORMATTING HELPERS
 # ============================================================================
 # def _fmt_comma(value, width: int, decimals: int = 0) -> str:
-#     """COMMAw.d equivalent — comma-separated, right-justified to *width*."""
+#     """COMMAw.d equivalent â€” comma-separated, right-justified to *width*."""
 #     if value is None:
 #         return " " * width
 #     try:
@@ -345,7 +347,7 @@ print(f"  LOANTEMP rows: {len(loantemp):,}")
 #     return s.rjust(width)
 
 def _fmt_comma(value, width, decimals=0):
-    """COMMAw.d equivalent – commas if they fit, otherwise no commas."""
+    """COMMAw.d equivalent â€“ commas if they fit, otherwise no commas."""
     if value is None:
         return " " * width
     try:
@@ -377,7 +379,7 @@ def _fmt_comma(value, width, decimals=0):
 
 
 def _fmt_z(value, width: int) -> str:
-    """Zw. equivalent — zero-padded integer."""
+    """Zw. equivalent â€” zero-padded integer."""
     return f"{int(value or 0):0{width}d}"
 
 
